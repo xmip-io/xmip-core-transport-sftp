@@ -55,6 +55,7 @@ impl Loopback for SftpTransport {
             user: self.user.clone(),
             credential: self.credential.clone(),
             secured: self.secured.clone(),
+            naming: self.naming.clone(),
             timeout: self.timeout,
             pins: std::sync::Arc::clone(&self.pins),
             clients: Pool::new(),

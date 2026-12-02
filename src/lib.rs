@@ -100,7 +100,7 @@ use transport::claim::{Claimant, Claiming, Held, Site, Sited};
 #[cfg(feature = "default")]
 use transport::error::{Result, TransportError};
 #[cfg(feature = "default")]
-use transport::file_name::file_name;
+use transport::file_name::Naming;
 #[cfg(feature = "default")]
 use transport::loopback::LOOPBACK_TIMEOUT;
 #[cfg(feature = "default")]
@@ -125,6 +125,8 @@ pub struct SftpTransport {
     /// a key, presented in place of `credential` (ADR-0019, amendment
     /// 2026-10-29).
     secured: Option<Secured>,
+    /// How a send names the file it puts: its Location's `name` pattern.
+    naming: Naming,
     timeout: Option<Duration>,
     /// The host keys its servers are held to, pinned on first contact: the
     /// node's, kept under its data directory, where the runtime built it.
@@ -156,6 +158,7 @@ impl SftpTransport {
             user: String::new(),
             credential: None,
             secured: None,
+            naming: Naming::default(),
             timeout: None,
             pins: Arc::new(Pinned::in_memory()),
             clients: Pool::new(),
@@ -210,12 +213,12 @@ impl SftpTransport {
     }
 
     /// Where a target names the server and file — `sftp://host/dir/name` — or
-    /// is a name alone on this transport's server.
+    /// is a name alone on this transport's server, its folder kept; the
+    /// empty target, a Send Location's, names its server alone.
     fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, &'a str) {
-        match Target::under(Self::SCHEMES, target).map(|named| (named.authority(), named.path())) {
-            Some((authority, path)) => (authority, last_segment(path)),
-            None => (self.authority(), target),
-        }
+        Target::under(Self::SCHEMES, target).map_or((self.authority(), target), |named| {
+            (named.authority(), named.path())
+        })
     }
 
     /// What it authenticates with now: the secret its Location names, read
@@ -262,17 +265,24 @@ impl Configured for SftpTransport {
         address
     }
 
+    /// The empty target: the server the address names, each Message a file
+    /// there named as it says (ADR-0024, amendment 2026-12-02).
+    fn own_target(_address: &str) -> &str {
+        transport::destination::OWN
+    }
+
     fn timeout_kept(&mut self) -> Option<&mut dyn transport::configured::TimeoutKept> {
         Some(&mut self.timeout)
     }
 
     /// The user comes from the address; the password or the key is the
     /// secret the Location names, never a setting.
-    fn configured(address: &str, _settings: &Read) -> Result<Self> {
+    fn configured(address: &str, settings: &Read) -> Result<Self> {
         let mut transport = Self::new(address);
         if let Some(user) = Target::under(Self::SCHEMES, address).and_then(|named| named.user()) {
             transport = transport.as_user(user);
         }
+        transport.naming = Naming::read(settings);
         Ok(transport)
     }
 
@@ -299,12 +309,6 @@ impl Configured for SftpTransport {
         self.secured = Some(secured);
         Ok(self)
     }
-}
-
-/// The last `/`-separated segment of `path`, the file's own name.
-#[cfg(feature = "default")]
-fn last_segment(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 #[cfg(feature = "default")]
@@ -352,12 +356,13 @@ impl Transport for SftpTransport {
 
     /// Put the file on the connection kept for the server, keys exchanged
     /// and authenticated on the first send to it; a channel per file. It is
-    /// named as the file family names it (`transport::file_name`): the name
-    /// the Message was received under, else its identifier; the target's
-    /// own name where a test or a tool sent bytes it holds.
+    /// named as the file family names it ([`Naming::placed`]): the name the
+    /// Message was received under, else the Location's `name` pattern or
+    /// its identifier; the target's own name where a test or a tool sent
+    /// bytes it holds, and the folder a target names kept.
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
-        let (address, given) = self.resolve(target);
-        let name = &file_name(&outgoing, None, given, address)?;
+        let (address, path) = self.resolve(target);
+        let name = &self.naming.placed(&outgoing, path, "", address)?;
         self.clients.exchange(
             address,
             || self.connect(address).map(Connection::new),
@@ -442,9 +447,71 @@ mod tests {
         assert_eq!(transport.authority(), "host:22");
         assert_eq!(
             transport.resolve("sftp://other:22/a/b.edi"),
-            ("other:22", "b.edi")
+            ("other:22", "a/b.edi"),
+            "the folder kept"
         );
         assert_eq!(transport.resolve("plain.edi"), ("host:22", "plain.edi"));
+        assert_eq!(transport.resolve(""), ("host:22", ""), "the Location's own");
+    }
+
+    /// Two Messages sent to one Location are put as two files under their
+    /// own names, one carrying none under the Location's pattern, and a
+    /// folder a target names is kept, bare or under the scheme; held bytes
+    /// sent to the Location's own target name nothing, and are refused
+    /// before the server is reached (ADR-0024, amendment 2026-12-02).
+    #[test]
+    fn each_message_is_put_under_its_own_name_and_a_folder_named_is_kept() {
+        use transport::file_name::received_as;
+        use xcore::settings::Given;
+        const PUTS: usize = 5;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        let far_end = std::thread::spawn(move || {
+            let host = SigningKey::from_bytes(&[0x5e; 32]);
+            let (stream, _) =
+                socket::accept_tcp(&listener, Some(Duration::from_secs(5))).expect("accept");
+            let files = subsystem::Files::new();
+            server::serve_channels(stream, &host, files, (PUTS, &crate::fixture::check()))
+                .expect("served")
+        });
+        let given = [(
+            "name".to_string(),
+            Given::Text("order-{message}.edi".to_string()),
+        )];
+        let location = format!("sftp://{}@{address}", crate::fixture::USER);
+        let near = SftpTransport::open(&location, Applies::Send, &given)
+            .expect("built")
+            .with_password(crate::fixture::SECRET.as_str())
+            .timing_out_after(Duration::from_secs(5));
+        let own = SftpTransport::own_target(&location);
+        let refused = near.send(own, b"held").expect_err("names nothing");
+        assert!(refused.message.contains("names no file"), "{refused}");
+        let message = "0199f0a1-7c2e";
+        for name in [Some("1.edi"), Some("2.edi"), None] {
+            let context = received_as(name);
+            let body = name.unwrap_or("patterned").as_bytes();
+            let outgoing = transport::Outgoing::held(body).carrying(&context);
+            near.send_from(own, outgoing.of_message(message))
+                .expect("put");
+        }
+        near.send("out/3.edi", b"3.edi").expect("a folder kept");
+        near.send(&format!("sftp://{address}/out/4.edi"), b"4.edi")
+            .expect("a folder kept under the scheme");
+        drop(near);
+        let served = far_end.join().expect("far end");
+        let patterned = format!("order-{message}.edi");
+        let expected = [
+            ("1.edi", "1.edi"),
+            ("2.edi", "2.edi"),
+            (patterned.as_str(), "patterned"),
+            ("out/3.edi", "3.edi"),
+            ("out/4.edi", "4.edi"),
+        ];
+        for (name, bytes) in expected {
+            let put = served.files.get(name).map(Vec::as_slice);
+            assert_eq!(put, Some(bytes.as_bytes()), "{name}");
+        }
+        assert_eq!(served.files.len(), 5, "none written over another");
     }
 
     #[test]
