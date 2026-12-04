@@ -3,7 +3,7 @@ name = "xmip-core-transport-sftp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-sftp"
+repository = "https://github.com/xmip-io/xmip-core-transport-sftp"
 description = "SFTP transport: the SSH file transfer protocol over an SSH session; a Receive Location lists and reads, a Send Location writes. A xmip-core-transport technology."
 publish.workspace = true
 

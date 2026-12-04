@@ -1,7 +1,7 @@
 # xmip-core-transport-sftp
 
 SFTP transport: the SSH file transfer protocol over an SSH session; a Receive Location lists and reads, a Send Location writes. A technology of
-[xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+[xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 One file is one Stream, carried over a real SSH handshake — Curve25519 key
 exchange, an Ed25519 host key, `aes256-ctr` with `hmac-sha2-256`, then password
@@ -45,7 +45,7 @@ A file is taken once it is finished, and by one node (ADR-0024, amendment 2026-1
 
 A file is consumed only after the runtime's whole receive cycle. A receive lists and claims over one channel and hands each claimed file back unread; its body is read a `READ` request (32 KiB) at a time as the runtime asks, never whole in memory. `Accepted` removes the claimed file (`SSH_FXP_REMOVE`). `Refused` renames it back under its dropped name: a refusal at a transport gate keeps nothing in Xmip, so the file is the only copy. This Location does not receive it again while it is unchanged — the length and modification time its `READDIR` entry carries (`SSH_FILEXFER_ATTR_SIZE` and `ACMODTIME`, whole seconds in version 3); written again, it is a new arrival. Version 3 times are whole seconds, so a file written again within the same second at the same length looks unchanged until it changes again. What is remembered as refused is the node process's: a node started again receives a refused file once more, and refuses it again. `Failed`, or an arrival let go without a verdict, renames it back, and a later receive lists it again. A return is a rename, which version 3 refuses onto an existing name, so a file dropped under the dropped name since is never replaced: the claimed one is held, with why (`SftpTransport::held`), and goes back once the name is free. The channel stays open, held by one thread for the receive, until every arrival of it has its verdict (`transport::together`), so the reads and removes cost the round trips they did when a receive took and removed every file itself; the connection then goes back to the pool. A send that finds it lent to a receive opens a connection of its own. Until 2026-10-02 a receive read and removed every file before handing it back.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
 ## The declaration
 
@@ -54,7 +54,7 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
 
 ## The address alone
 
