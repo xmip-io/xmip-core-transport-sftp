@@ -22,7 +22,8 @@ use xmip_core_transport_sftp::{SftpTransport, server, subsystem};
 
 /// What a put or a harvest may take, the fastest of five
 /// (`xcore::latency::spread`): a channel of its own each, which is SFTP's,
-/// and seven or eight round trips on it. The budget is five milliseconds,
+/// and seven to nine round trips on it, a put's rename into place among
+/// them (`placing.rs`). The budget is five milliseconds,
 /// not the millisecond `xcore::latency::Rounds` holds a wake to, so no
 /// plain wake is measured beside it. Until 2026-11-15 the hundred were
 /// timed once together, the connection's handshake among them.

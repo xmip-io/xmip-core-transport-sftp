@@ -7,7 +7,12 @@
 //! file system makes each of its own. What the claim leans on is kept
 //! (ADR-0024, amendment 2026-10-13): an open with `EXCL` of a name that
 //! exists is refused, a rename onto a name that exists is refused, as
-//! version 3 says, and a rename keeps the file's modification time.
+//! version 3 says, and a rename keeps the file's modification time
+//! ([`rename`]). A name holds its folders, `in/order.edi`, and a listing
+//! lists the files directly in the folder it opened, each by its name there,
+//! as a file system lists a directory.
+
+mod rename;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -21,12 +26,14 @@ use net::ceiling;
 use ssh::{SshRead, SshWrite};
 use transport::error::{Result, protocol_error};
 
+use crate::placing::POSIX_RENAME;
 use crate::subsystem::{
-    ATTR_ACMODTIME, ATTR_SIZE, ATTRS, CLOSE, DATA, EOF, F_EXCL, F_TRUNC, F_WRITE, FAILURE, Files,
-    HANDLE, INIT, NAME, NO_SUCH_FILE, OK, OPEN, OPENDIR, PROTOCOL, READ, READDIR, REMOVE, RENAME,
-    STAT, STATUS, VERSION, WRITE, frame, utf8,
+    ATTR_ACMODTIME, ATTR_SIZE, ATTRS, CLOSE, DATA, EOF, EXTENDED, F_EXCL, F_TRUNC, F_WRITE,
+    FAILURE, Files, HANDLE, INIT, NAME, NO_SUCH_FILE, OK, OPEN, OPENDIR, PROTOCOL, READ, READDIR,
+    REMOVE, RENAME, STAT, STATUS, VERSION, WRITE, frame, utf8,
 };
 use ssh::channel::Channel;
+use transport::claim::may_arrive;
 
 /// One directory several connections serve at once.
 pub type Shared = Arc<Mutex<Directory>>;
@@ -35,8 +42,9 @@ pub type Shared = Arc<Mutex<Directory>>;
 pub type Told = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The directory the far end serves: its files, when each was last
-/// written, the modification time a listing gives beside its length, and
-/// who is told of each file a client finished writing.
+/// written, the modification time a listing gives beside its length, who
+/// is told of each file that arrives, and whether it offers OpenSSH's
+/// rename.
 #[derive(Default)]
 pub struct Directory {
     /// The files, name to bytes.
@@ -44,6 +52,8 @@ pub struct Directory {
     written: BTreeMap<String, u32>,
     newest: u32,
     told: Option<Told>,
+    /// Offers no extension, as a server that speaks version 3 alone.
+    bare: bool,
 }
 
 impl Directory {
@@ -56,12 +66,22 @@ impl Directory {
         }
     }
 
-    /// The same directory, telling `told` the name of each file a client
-    /// finished writing, as it closes it: what a far end's owner is told
-    /// instead of looking (ADR-0028, amendment 2026-10-22).
+    /// The same directory, telling `told` the name of each file that
+    /// arrives — written under its own name, as it is closed, or renamed
+    /// into place from the name a send wrote it under ([`rename`]) — never
+    /// a name no listing takes: what a far end's owner is told instead of
+    /// looking (ADR-0028, amendment 2026-10-22).
     #[must_use]
     pub fn telling(mut self, told: Told) -> Self {
         self.told = Some(told);
+        self
+    }
+
+    /// The same directory offering no extension, as a server that speaks
+    /// version 3 alone: no rename replaces a file (`crate::placing`).
+    #[must_use]
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
         self
     }
 
@@ -103,11 +123,12 @@ pub fn serve(channel: &mut Channel<'_>, directory: &Mutex<Directory>) -> Result<
 }
 
 /// A handle the far end handed out: a file to write, a file to read, or a
-/// directory whose entries are still to be read.
+/// folder — by the prefix of its names, `in/`, empty for where the login
+/// lands — and whether its entries were read.
 enum Handle {
     Write(String),
     Read(String),
-    Dir(bool),
+    Dir(bool, String),
 }
 
 /// The reply to one request against `directory`.
@@ -123,6 +144,9 @@ fn answer(
         INIT => {
             let mut version = Vec::new();
             version.u32_be(PROTOCOL);
+            if !directory.bare {
+                version.string(POSIX_RENAME.as_bytes()).string(b"1");
+            }
             Ok(frame(VERSION, &version))
         }
         OPEN => on_open(&mut reader, directory, handles, next),
@@ -130,10 +154,13 @@ fn answer(
         READ => on_read(&mut reader, directory, handles),
         OPENDIR => {
             let id = reader.u32_be()?;
-            let _path = reader.string()?;
+            let folder = match utf8(reader.string()?)?.trim_end_matches('/') {
+                "" | "." => String::new(),
+                path => format!("{path}/"),
+            };
             let handle = format!("d{next}");
             *next += 1;
-            handles.insert(handle.clone(), Handle::Dir(false));
+            handles.insert(handle.clone(), Handle::Dir(false, folder));
             Ok(handle_reply(id, &handle))
         }
         READDIR => on_readdir(&mut reader, directory, handles),
@@ -142,6 +169,7 @@ fn answer(
             let handle = utf8(reader.string()?)?;
             if let (Some(Handle::Write(name)), Some(told)) =
                 (handles.remove(&handle), &directory.told)
+                && may_arrive(&name)
             {
                 told(&name);
             }
@@ -157,7 +185,8 @@ fn answer(
                 Ok(status(id, NO_SUCH_FILE, "no such file"))
             }
         }
-        RENAME => on_rename(&mut reader, directory),
+        RENAME => rename::on_rename(&mut reader, directory),
+        EXTENDED => rename::on_extended(&mut reader, directory),
         STAT => {
             let id = reader.u32_be()?;
             let name = utf8(reader.string()?)?;
@@ -177,25 +206,6 @@ fn answer(
         }
         other => Err(protocol_error(format!("an SFTP request of type {other}"))),
     }
-}
-
-/// Rename a file, keeping when it was written; refused onto a name that
-/// exists, as version 3 says.
-fn on_rename(reader: &mut Cursor<'_>, directory: &mut Directory) -> Result<Vec<u8>> {
-    let id = reader.u32_be()?;
-    let from = utf8(reader.string()?)?;
-    let to = utf8(reader.string()?)?;
-    if directory.files.contains_key(&to) {
-        return Ok(status(id, FAILURE, "the new name exists"));
-    }
-    let Some(bytes) = directory.files.remove(&from) else {
-        return Ok(status(id, NO_SUCH_FILE, "no such file"));
-    };
-    directory.files.insert(to.clone(), bytes);
-    if let Some(written) = directory.written.remove(&from) {
-        directory.written.insert(to, written);
-    }
-    Ok(status(id, OK, "renamed"))
 }
 
 /// Open a file: for writing it is created empty, for reading it must exist.
@@ -293,11 +303,11 @@ fn on_readdir(
     let id = reader.u32_be()?;
     let handle = utf8(reader.string()?)?;
     match handles.get_mut(&handle) {
-        Some(Handle::Dir(read)) if !*read => {
+        Some(Handle::Dir(read, folder)) if !*read => {
             *read = true;
-            Ok(name_reply(id, directory))
+            Ok(name_reply(id, directory, folder))
         }
-        Some(Handle::Dir(_)) => Ok(status(id, EOF, "end of directory")),
+        Some(Handle::Dir(..)) => Ok(status(id, EOF, "end of directory")),
         _ => Ok(status(
             id,
             FAILURE,
@@ -318,13 +328,22 @@ fn data_reply(id: u32, data: &[u8]) -> Vec<u8> {
     frame(DATA, &body)
 }
 
-/// Every file, each with its length and its modification time.
-fn name_reply(id: u32, directory: &Directory) -> Vec<u8> {
+/// Every file directly in the folder whose names start `folder`, each by
+/// its name there, with its length and its modification time.
+fn name_reply(id: u32, directory: &Directory, folder: &str) -> Vec<u8> {
+    let listed: Vec<(&String, &str, &Vec<u8>)> = directory
+        .files
+        .iter()
+        .filter_map(|(path, bytes)| {
+            let name = path.strip_prefix(folder)?;
+            (!name.contains('/')).then_some((path, name, bytes))
+        })
+        .collect();
     let mut body = Vec::new();
     body.u32_be(id)
-        .u32_be(u32::try_from(directory.files.len()).unwrap_or(u32::MAX));
-    for (name, bytes) in &directory.files {
-        let modified = directory.modified(name);
+        .u32_be(u32::try_from(listed.len()).unwrap_or(u32::MAX));
+    for (path, name, bytes) in listed {
+        let modified = directory.modified(path);
         body.string(name.as_bytes())
             .string(name.as_bytes())
             .u32_be(ATTR_SIZE | ATTR_ACMODTIME)
@@ -415,7 +434,7 @@ mod tests {
         files.files.insert("one".to_string(), Vec::new());
         files.files.insert("two".to_string(), b"xy".to_vec());
         let mut handles = BTreeMap::new();
-        handles.insert("d0".to_string(), Handle::Dir(false));
+        handles.insert("d0".to_string(), Handle::Dir(false, String::new()));
         let mut readdir = Vec::new();
         readdir.u32_be(1).string(b"d0");
         let first = answer(READDIR, &readdir, &mut files, &mut handles, &mut 1).expect("dir");
@@ -466,10 +485,44 @@ mod tests {
         assert_eq!(*heard.lock().expect("heard"), ["probe.bin"]);
     }
 
+    /// Open problem 262, 2026-12-05: a listing listed every file whatever
+    /// folder it opened, as the client listed where the login lands.
+    #[test]
+    fn a_listing_lists_the_files_directly_in_the_folder_it_opened() {
+        let mut files = Directory::default();
+        for name in [
+            "root.edi",
+            "in/a.edi",
+            "in/b.edi",
+            "in/old/c.edi",
+            "inner.edi",
+        ] {
+            files.files.insert(name.to_string(), b"x".to_vec());
+        }
+        let mut handles = BTreeMap::new();
+        let listed = |path: &str, files: &mut Directory, handles: &mut BTreeMap<_, _>| {
+            let mut opendir = Vec::new();
+            opendir.u32_be(1).string(path.as_bytes());
+            let opened = answer(OPENDIR, &opendir, files, handles, &mut 0).expect("opened");
+            let mut readdir = Vec::new();
+            // The handle, past the frame, the id and its length.
+            readdir.u32_be(2).string(&opened[13..]);
+            let names = answer(READDIR, &readdir, files, handles, &mut 0).expect("listed");
+            let names = entries(&names[5..]).expect("names");
+            names.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(listed("in", &mut files, &mut handles), ["a.edi", "b.edi"]);
+        assert_eq!(listed("in/", &mut files, &mut handles), ["a.edi", "b.edi"]);
+        assert_eq!(
+            listed(".", &mut files, &mut handles),
+            ["inner.edi", "root.edi"]
+        );
+    }
+
     #[test]
     fn an_unknown_request_type_is_refused() {
         let mut files = Directory::default();
         let mut handles = BTreeMap::new();
-        assert!(answer(200, &[], &mut files, &mut handles, &mut 0).is_err());
+        assert!(answer(199, &[], &mut files, &mut handles, &mut 0).is_err());
     }
 }

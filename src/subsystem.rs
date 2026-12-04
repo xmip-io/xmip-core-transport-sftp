@@ -1,9 +1,16 @@
 //! The SFTP subsystem, version 3 (draft-ietf-secsh-filexfer-02): the client's
-//! requests — INIT, OPEN, WRITE, READ, CLOSE, OPENDIR, READDIR, REMOVE, and
-//! the claim's STAT and RENAME (`site.rs`) — and the wire vocabulary they
-//! share with the far end in [`crate::directory`].
+//! requests — INIT, OPEN, WRITE, READ, CLOSE, OPENDIR, READDIR, REMOVE, the
+//! claim's STAT and RENAME (`site.rs`), and a send's rename over its target
+//! (`placing.rs`) — and the wire vocabulary they share with the far end in
+//! [`crate::directory`].
 //! The client here is Xmip putting a file into a directory and reading files
 //! out of one, a request's worth at a time.
+//!
+//! **A session works in its Location's directory**, `sftp://user@host/in`,
+//! as FTP changes to its own (`CWD`): SFTP has no current directory, so each
+//! name a request carries is joined to it ([`Sftp::at`]) and a listing lists
+//! it. Until 2026-12-05 the address's directory was not read, and a
+//! Location sent to and took from the login's own folder (open problem 262).
 
 use std::collections::BTreeMap;
 
@@ -25,6 +32,7 @@ pub(crate) const READDIR: u8 = 12;
 pub(crate) const REMOVE: u8 = 13;
 pub(crate) const STAT: u8 = 17;
 pub(crate) const RENAME: u8 = 18;
+pub(crate) const EXTENDED: u8 = 200;
 pub(crate) const STATUS: u8 = 101;
 pub(crate) const HANDLE: u8 = 102;
 pub(crate) const DATA: u8 = 103;
@@ -41,6 +49,7 @@ pub(crate) const OK: u32 = 0;
 pub(crate) const EOF: u32 = 1;
 pub(crate) const NO_SUCH_FILE: u32 = 2;
 pub(crate) const FAILURE: u32 = 4;
+pub(crate) const OP_UNSUPPORTED: u32 = 8;
 
 /// The subsystem's name, which the channel asks for (RFC 4254 section 6.5).
 pub const SUBSYSTEM: &str = "sftp";
@@ -77,41 +86,62 @@ pub type Listed = (String, Option<Stamp>);
 pub struct Sftp<'a, 'conn> {
     channel: &'a mut Channel<'conn>,
     next_id: u32,
+    /// The directory every name is in, a path from where the login lands;
+    /// empty where the Location's address names none.
+    directory: String,
+    /// Whether the server offered [`crate::placing::POSIX_RENAME`].
+    pub(crate) posix_rename: bool,
 }
 
 impl<'a, 'conn> Sftp<'a, 'conn> {
-    /// Exchange the INIT and VERSION that open the subsystem.
+    /// Exchange the INIT and VERSION that open the subsystem, working in
+    /// `directory` from here on: every name a request carries is in it.
     ///
     /// # Errors
     /// Where the server answered another version.
-    pub fn start(channel: &'a mut Channel<'conn>) -> Result<Self> {
+    pub fn start(channel: &'a mut Channel<'conn>, directory: &str) -> Result<Self> {
         let mut sftp = Self {
             channel,
             next_id: 1,
+            directory: directory.to_string(),
+            posix_rename: false,
         };
         let mut init = Vec::new();
         init.u32_be(PROTOCOL);
         sftp.send(INIT, &init)?;
         let (kind, body) = sftp.recv()?;
-        if kind != VERSION || Cursor::new(&body).u32_be()? != PROTOCOL {
+        let mut version = Cursor::new(&body);
+        if kind != VERSION || version.u32_be()? != PROTOCOL {
             return Err(protocol_error(
                 "a server that does not speak SFTP version 3",
             ));
         }
+        // The extensions it offers, each a name and its data.
+        while !version.remaining().is_empty() {
+            let (name, _) = (version.string()?, version.string()?);
+            sftp.posix_rename |= name == crate::placing::POSIX_RENAME.as_bytes();
+        }
         Ok(sftp)
     }
 
-    /// Put `outgoing`'s body into the directory as `name`, a `WRITE` of
-    /// [`CHUNK`] bytes at a time as it is read, never whole in memory; an
-    /// empty body one empty `WRITE`.
+    /// `name` as a request carries it: in the session's directory.
+    #[must_use]
+    pub fn at(&self, name: &str) -> String {
+        joined(&self.directory, name)
+    }
+
+    /// Put `outgoing`'s body into the directory as `name`, a new file, a
+    /// `WRITE` of [`CHUNK`] bytes at a time as it is read, never whole in
+    /// memory; an empty body one empty `WRITE`. A send writes it beside its
+    /// target and renames it over it (`crate::placing`).
     ///
     /// # Errors
     /// Where the body could not be read, or the open, a write or the close
-    /// was refused.
+    /// was refused: a file of that name exists already among them.
     pub fn put(&mut self, name: &str, outgoing: &transport::Outgoing<'_>) -> Result<()> {
-        let handle = self.open(name, F_WRITE | F_CREAT | F_TRUNC)?;
+        let handle = self.open(name, F_WRITE | F_CREAT | F_EXCL)?;
         let mut offset = 0u64;
-        outgoing.pieces(CHUNK, |chunk| {
+        let written = outgoing.pieces(CHUNK, |chunk| {
             let mut write = Vec::new();
             write
                 .u32_be(self.id())
@@ -121,8 +151,10 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
             self.request(WRITE, &write, "the write")?;
             offset += chunk.len() as u64;
             Ok(())
-        })?;
-        self.close(&handle)
+        });
+        // Closed either way, so a part a failed write left can be removed.
+        let closed = self.close(&handle);
+        written.and(closed)
     }
 
     /// Open `name` for reading: the handle [`Self::read_at`] reads it by,
@@ -165,8 +197,12 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     /// # Errors
     /// Where the directory could not be opened or listed.
     pub fn list(&mut self) -> Result<Vec<Listed>> {
+        let here = match self.directory.as_str() {
+            "" => ".".to_string(),
+            directory => directory.to_string(),
+        };
         let mut opendir = Vec::new();
-        opendir.u32_be(self.id()).string(b".");
+        opendir.u32_be(self.id()).string(here.as_bytes());
         self.send(OPENDIR, &opendir)?;
         let handle = self.expect_handle()?;
         let mut names = Vec::new();
@@ -193,14 +229,14 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     /// Where the server refused.
     pub fn remove(&mut self, name: &str) -> Result<()> {
         let mut remove = Vec::new();
-        remove.u32_be(self.id()).string(name.as_bytes());
+        remove.u32_be(self.id()).string(self.at(name).as_bytes());
         self.request(REMOVE, &remove, "the remove")
     }
 
     pub(crate) fn open(&mut self, name: &str, flags: u32) -> Result<String> {
         let mut open = Vec::new();
         open.u32_be(self.id())
-            .string(name.as_bytes())
+            .string(self.at(name).as_bytes())
             .u32_be(flags)
             .u32_be(0);
         self.send(OPEN, &open)?;
@@ -263,6 +299,18 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
             .split_first()
             .ok_or_else(|| protocol_error("an SFTP packet with no type"))?;
         Ok((*kind, rest.to_vec()))
+    }
+}
+
+/// `name` in `directory`, a path from where the login lands: `name` itself
+/// where the directory is empty or `name` a path from the root.
+#[must_use]
+pub fn joined(directory: &str, name: &str) -> String {
+    let directory = directory.trim_end_matches('/');
+    if directory.is_empty() || name.starts_with('/') {
+        name.to_string()
+    } else {
+        format!("{directory}/{name}")
     }
 }
 

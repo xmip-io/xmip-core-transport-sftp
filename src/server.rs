@@ -176,6 +176,7 @@ mod tests {
     use std::net::TcpListener;
     use std::time::Duration;
     use transport::Configured;
+    use transport::claim::Claimant;
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
@@ -211,8 +212,9 @@ mod tests {
                 (Some(secs(5)), &transport::Pinned::in_memory()),
             )
             .expect("connect");
+            let one = transport::Outgoing::held(b"one exchange");
             client
-                .put("probe.bin", &transport::Outgoing::held(b"one exchange"))
+                .place("", &Claimant::process(), "probe.bin", &one)
                 .expect("put");
             // Hung up, so the far end stops waiting for another channel.
             drop(client);
@@ -286,8 +288,9 @@ mod tests {
             (Some(secs(10)), &transport::Pinned::in_memory()),
         )
         .expect("connect");
+        let big = transport::Outgoing::held(&payload);
         client
-            .put("big.bin", &transport::Outgoing::held(&payload))
+            .place("", &Claimant::process(), "big.bin", &big)
             .expect("put");
         // Hung up, so the far end stops waiting for another channel.
         drop(client);

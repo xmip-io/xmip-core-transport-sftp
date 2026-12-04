@@ -1,8 +1,8 @@
 //! Xmip as the SSH client: connect, exchange the version and the keys,
 //! authenticate, and run the SFTP subsystem over one channel. A Send Location
-//! puts a file into a directory; a Receive Location lists the directory and
-//! reads each file, removing it once its receive cycle accepted it
-//! ([`crate::connection`]).
+//! puts a file in place in a directory ([`crate::placing`]); a Receive
+//! Location lists the directory and reads each file, removing it once its
+//! receive cycle accepted it ([`crate::connection`]).
 
 use std::time::Duration;
 
@@ -117,28 +117,24 @@ impl Client {
         Ok(Self { conn })
     }
 
-    /// Open the subsystem over one channel, run `work`, and close the channel.
+    /// Open the subsystem over one channel working in `directory`, a path
+    /// from where the login lands — empty for there — run `work`, and close
+    /// the channel. A send puts its file in place on one
+    /// ([`Self::place`]).
     ///
     /// # Errors
     /// Where the channel, the subsystem or `work` failed.
     pub(crate) fn with_subsystem<T>(
         &mut self,
+        directory: &str,
         work: impl FnOnce(&mut Sftp) -> Result<T>,
     ) -> Result<T> {
         let mut channel = Channel::open(&mut self.conn, subsystem::SUBSYSTEM)?;
         let outcome = {
-            let mut sftp = Sftp::start(&mut channel)?;
+            let mut sftp = Sftp::start(&mut channel, directory)?;
             work(&mut sftp)?
         };
         channel.close()?;
         Ok(outcome)
-    }
-
-    /// Put `outgoing`'s body into the directory as `name`, as it is read.
-    ///
-    /// # Errors
-    /// Where the body could not be read, or the subsystem refused the put.
-    pub fn put(&mut self, name: &str, outgoing: &transport::Outgoing<'_>) -> Result<()> {
-        self.with_subsystem(|sftp| sftp.put(name, outgoing))
     }
 }

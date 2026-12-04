@@ -71,8 +71,12 @@ impl Loopback for SftpTransport {
             clients: Pool::new(),
             claiming: self.claiming.clone(),
         };
-        near.connect(address)?
-            .put(PROBE, &transport::Outgoing::held(payload))
+        near.connect(address)?.place(
+            "",
+            self.claiming.claimant(),
+            PROBE,
+            &transport::Outgoing::held(payload),
+        )
     }
 }
 
@@ -151,8 +155,9 @@ mod tests {
             (Some(LOOPBACK_TIMEOUT), &transport::Pinned::in_memory()),
         )
         .expect("signed in");
+        let claimant = transport::claim::Claimant::process();
         client
-            .put(PROBE, &transport::Outgoing::held(b"signed"))
+            .place("", &claimant, PROBE, &transport::Outgoing::held(b"signed"))
             .expect("put");
         drop(client);
         far.join().expect("far end").expect("an arrival")

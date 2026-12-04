@@ -92,16 +92,17 @@ impl Connection {
         }
     }
 
-    /// List and claim at most `most` of the directory on a channel of its
-    /// own, as `claiming` claims, the rest left for a later harvest, and
-    /// hand back each claimed file as an arrival read and told over that
-    /// channel: `origin` makes its origin from its dropped name.
+    /// List and claim at most `most` of `directory` — a path from where the
+    /// login lands, empty for there — on a channel of its own, as `claiming`
+    /// claims, the rest left for a later harvest, and hand back each claimed
+    /// file as an arrival read and told over that channel: `origin` makes
+    /// its origin from its dropped name.
     ///
     /// # Errors
     /// Where the client is lent or broken, or the listing failed.
     pub fn harvest(
         &self,
-        origin: impl Fn(&str) -> String,
+        (directory, origin): (&str, impl Fn(&str) -> String),
         claiming: &Claiming<Stamp>,
         most: usize,
     ) -> Result<Vec<Arrived>> {
@@ -116,10 +117,13 @@ impl Connection {
         let (listed, taken) = sync_channel(1);
         let (asking, requests) = channel();
         let line = Arc::clone(&self.0);
-        let claims = claiming.clone();
+        let (claims, directory) = (claiming.clone(), directory.to_string());
         std::thread::Builder::new()
             .name("sftp-harvest".to_string())
-            .spawn(move || harvesting(client, &line, most, &claims, &listed, &requests))
+            .spawn(move || {
+                let over = (&*line, directory.as_str());
+                harvesting(client, over, most, &claims, &listed, &requests);
+            })
             .map_err(|e| transport::error::classify("starting a harvest", &e))?;
         let taken = taken
             .recv()
@@ -172,19 +176,19 @@ impl Pooled for Connection {
     }
 }
 
-/// The harvest's thread: list and claim, answer the arrivals until the
-/// last is let go, close the channel, and give the client back. An empty
-/// harvest, and the last arrival's finish, are answered once the client is
-/// back, so the next receive finds it.
+/// The harvest's thread: list and claim in `directory`, answer the arrivals
+/// until the last is let go, close the channel, and give the client back to
+/// `line`. An empty harvest, and the last arrival's finish, are answered
+/// once the client is back, so the next receive finds it.
 fn harvesting(
     mut client: Client,
-    line: &Mutex<Line>,
+    (line, directory): (&Mutex<Line>, &str),
     most: usize,
     claiming: &Claiming<Stamp>,
     listed: &SyncSender<Result<Vec<Taken>>>,
     requests: &Receiver<Request>,
 ) {
-    let harvested = client.with_subsystem(|sftp| {
+    let harvested = client.with_subsystem(directory, |sftp| {
         let taken = claiming.take(&SftpSite::new(sftp), most)?;
         if taken.is_empty() {
             return Ok(Ended::Empty);

@@ -7,7 +7,8 @@
 //! `RENAME`, and so is the return: version 3 refuses a rename onto a name
 //! that exists (draft-ietf-secsh-filexfer-02, section 6.5), so a file dropped
 //! under the dropped name since is never replaced, and the claimed one is
-//! held until the name is free.
+//! held until the name is free. Every name is the session's directory's,
+//! joined to it as the request is made ([`Sftp::at`]).
 
 use std::cell::RefCell;
 
@@ -44,8 +45,8 @@ impl Sftp<'_, '_> {
         let mut rename = Vec::new();
         rename
             .u32_be(self.id())
-            .string(from.as_bytes())
-            .string(to.as_bytes());
+            .string(self.at(from).as_bytes())
+            .string(self.at(to).as_bytes());
         self.status_of(RENAME, &rename, "the rename")
     }
 
@@ -55,7 +56,7 @@ impl Sftp<'_, '_> {
     /// Where the channel broke.
     pub fn removed(&mut self, name: &str) -> Result<u32> {
         let mut remove = Vec::new();
-        remove.u32_be(self.id()).string(name.as_bytes());
+        remove.u32_be(self.id()).string(self.at(name).as_bytes());
         self.status_of(REMOVE, &remove, "the remove")
     }
 
@@ -65,7 +66,7 @@ impl Sftp<'_, '_> {
     /// Where the channel broke or the server refused for another reason.
     pub fn stat(&mut self, name: &str) -> Result<Option<Stamp>> {
         let mut stat = Vec::new();
-        stat.u32_be(self.id()).string(name.as_bytes());
+        stat.u32_be(self.id()).string(self.at(name).as_bytes());
         self.send(STAT, &stat)?;
         let (kind, body) = self.recv()?;
         match kind {
@@ -88,7 +89,7 @@ impl Sftp<'_, '_> {
     pub fn create_exclusive(&mut self, name: &str, bytes: &[u8]) -> Result<bool> {
         let mut open = Vec::new();
         open.u32_be(self.id())
-            .string(name.as_bytes())
+            .string(self.at(name).as_bytes())
             .u32_be(F_WRITE | F_CREAT | F_EXCL)
             .u32_be(0);
         self.send(OPEN, &open)?;

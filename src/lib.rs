@@ -8,8 +8,12 @@
 //! authentication (RFC 4252) proves who is calling, one session channel
 //! (RFC 4254) carries the `sftp` subsystem, and over that byte stream the
 //! SFTP protocol (draft-ietf-secsh-filexfer-02, version 3) opens, writes,
-//! reads, lists and removes files. A Send Location connects and puts a file
-//! into a directory; a Receive Location connects, lists a directory and hands
+//! reads, lists and removes files. Both work in the directory the address
+//! names, `in` of `sftp://user@host/in`, a path from where the login lands
+//! ([`subsystem`]). A Send Location connects and puts a file in place there,
+//! written beside its target and renamed over it once whole ([`placing`]),
+//! so a Party's poller never takes it half written; a Receive Location
+//! connects, lists the directory and hands
 //! each file back unread, read as the runtime asks and removed only when its
 //! receive cycle accepted it ([`connection`]); a refused file is left where
 //! it lies and not received again while it is unchanged. Everything up to
@@ -79,6 +83,8 @@ mod fixture;
 #[cfg(feature = "default")]
 mod loopback;
 #[cfg(feature = "default")]
+pub mod placing;
+#[cfg(feature = "default")]
 pub mod server;
 #[cfg(feature = "default")]
 pub mod site;
@@ -102,6 +108,8 @@ pub use server::{Served, serving, serving_each};
 pub use site::SftpSite;
 #[cfg(feature = "default")]
 pub use subsystem::Stamp;
+#[cfg(feature = "default")]
+use subsystem::joined;
 #[cfg(feature = "default")]
 use transport::claim::{Claimant, Claiming, Held, Site, Sited};
 #[cfg(feature = "default")]
@@ -208,6 +216,14 @@ impl SftpTransport {
         Target::under(Self::SCHEMES, &self.endpoint)
             .map(|named| (named.authority(), named.path()))
             .map_or(self.endpoint.as_str(), |(authority, _)| authority)
+    }
+
+    /// The directory `endpoint` names, `in` of `sftp://host/in`, a path from
+    /// where the login lands; empty where it names none. A receive lists it
+    /// and a send to its server puts its file there, as FTP changes to its
+    /// own (open problem 262).
+    fn directory(&self) -> &str {
+        Target::under(Self::SCHEMES, &self.endpoint).map_or("", |named| named.path())
     }
 
     /// Where a target names the server and file — `sftp://host/dir/name` — or
@@ -361,12 +377,12 @@ impl Transport for SftpTransport {
     /// receive ([`connection`]). A scheduled pickup, so the arrival carries
     /// no peer: the key in play was Xmip's own.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
-        let authority = self.authority();
-        let origin = |name: &str| format!("sftp://{authority}/{name}");
+        let (authority, directory) = (self.authority(), self.directory());
+        let origin = |name: &str| format!("sftp://{authority}/{}", joined(directory, name));
         self.clients.exchange(
             authority,
             || self.connect(authority).map(Connection::new),
-            |connection| connection.harvest(origin, &self.claiming, most),
+            |connection| connection.harvest((directory, origin), &self.claiming, most),
         )
     }
 
@@ -376,20 +392,35 @@ impl Transport for SftpTransport {
         )
     }
 
-    /// Put the file on the connection kept for the server, keys exchanged
-    /// and authenticated on the first send to it; a channel per file. It is
-    /// named as the file family names it ([`Naming::placed`]): the name the
-    /// Message was received under, else the Location's `name` pattern or
-    /// its identifier; the target's own name where a test or a tool sent
-    /// bytes it holds, and the folder a target names kept.
+    /// Put the file in place on the connection kept for the server, keys
+    /// exchanged and authenticated on the first send to it; a channel per
+    /// file. It is named as the file family names it ([`Naming::placed`]):
+    /// the name the Message was received under, else the Location's `name`
+    /// pattern or its identifier; the target's own name where a test or a
+    /// tool sent bytes it holds, and the folder a target names kept, as a
+    /// path from where the send lands — the Location's directory on its own
+    /// server — or there. It is written beside its target and renamed over
+    /// it once whole and kept ([`Client::place`]).
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let (address, path) = self.resolve(target);
         let name = &self.naming.placed(&outgoing, path, "", address)?;
+        let directory = if address == self.authority() {
+            self.directory()
+        } else {
+            ""
+        };
+        let claimant = self.claiming.claimant();
         self.clients.exchange(
             address,
             || self.connect(address).map(Connection::new),
-            |connection| connection.with(|client| client.put(name, &outgoing)),
+            |connection| {
+                connection.with(|client| client.place(directory, claimant, name, &outgoing))
+            },
         )
+    }
+
+    fn holds_back(&self) -> Option<&'static str> {
+        Some("the file is written beside its target and renamed into place once kept")
     }
 
     /// The file family's claim, in SFTP's words (ADR-0024, amendment
@@ -407,14 +438,17 @@ impl Sited for SftpTransport {
         &self.claiming
     }
 
-    /// On a channel of its own over the connection kept for the server.
+    /// On a channel of its own over the connection kept for the server, in
+    /// the Location's directory.
     fn with_site<T>(&self, act: &mut dyn FnMut(Site<'_, Stamp>) -> Result<T>) -> Result<T> {
-        let authority = self.authority();
+        let (authority, directory) = (self.authority(), self.directory());
         self.clients.exchange(
             authority,
             || self.connect(authority).map(Connection::new),
             |connection| {
-                connection.with(|client| client.with_subsystem(|sftp| act(&SftpSite::new(sftp))))
+                connection.with(|client| {
+                    client.with_subsystem(directory, |sftp| act(&SftpSite::new(sftp)))
+                })
             },
         )
     }
@@ -535,6 +569,42 @@ mod tests {
             assert_eq!(put, Some(bytes.as_bytes()), "{name}");
         }
         assert_eq!(served.files.len(), 5, "none written over another");
+    }
+
+    /// Open problem 262, 2026-12-05: a Location read its address's
+    /// authority alone, so it took from and sent to where the login lands.
+    /// Both follow the directory the address names, and so does the origin.
+    #[test]
+    fn a_location_receives_from_and_sends_to_the_directory_its_address_names() {
+        use std::sync::{Arc, Mutex};
+        let lying = [
+            ("in/a.edi", "a"),
+            ("a.edi", "home"),
+            ("in/old/a.edi", "old"),
+        ];
+        let files = lying
+            .into_iter()
+            .map(|(name, bytes)| (name.to_string(), bytes.as_bytes().to_vec()))
+            .collect();
+        let shared: directory::Shared = Arc::new(Mutex::new(directory::Directory::new(files)));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        let host = SigningKey::from_bytes(&[0x5e; 32]);
+        let timing = (Some(Duration::from_secs(5)), crate::fixture::check());
+        let _far = serving(listener, host, Arc::clone(&shared), timing).expect("serving");
+        let near = crate::fixture::near(format!("sftp://{address}/in/"))
+            .timing_out_after(Duration::from_secs(5));
+
+        let mut arrived = settled(&near);
+        assert_eq!(arrived.len(), 1, "the directory's own file alone");
+        assert_eq!(arrived[0].origin_uri, format!("sftp://{address}/in/a.edi"));
+        assert_eq!(arrived.remove(0).taken().expect("taken").bytes, b"a");
+        near.send("b.edi", b"b").expect("sent");
+        near.send(&format!("sftp://{address}/c.edi"), b"c")
+            .expect("sent to its own server by address");
+
+        let names: Vec<String> = shared.locked().files.keys().cloned().collect();
+        assert_eq!(names, ["a.edi", "in/b.edi", "in/c.edi", "in/old/a.edi"]);
     }
 
     #[test]
