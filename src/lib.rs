@@ -105,7 +105,7 @@ use transport::file_name::Naming;
 use transport::loopback::LOOPBACK_TIMEOUT;
 #[cfg(feature = "default")]
 use transport::{
-    Arrived, Configured, Directions, NodeStart, Pinned, Pool, ResourceClaim, Secured, Transport,
+    Arrived, Configured, Directions, NodeStart, Pinned, Pool, Presenting, ResourceClaim, Transport,
 };
 #[cfg(feature = "default")]
 use xcore::SecretKind;
@@ -121,10 +121,11 @@ pub struct SftpTransport {
     /// What a test or a tool built it to present; nothing where it was
     /// given none, which a server that checks who logs in turns down.
     credential: Option<Credential>,
-    /// The secret its Location names, read as it connects: a password or
-    /// a key, presented in place of `credential` (ADR-0019, amendment
-    /// 2026-10-29).
-    secured: Option<Secured>,
+    /// The identity it is handed, read as it connects: a password or a
+    /// key, presented in place of `credential` — the Location's own
+    /// secret, a Party's or Xmip's own (ADR-0019, amendment 2026-10-29,
+    /// and clause 3, amendment 2026-12-03).
+    presenting: Option<Presenting>,
     /// How a send names the file it puts: its Location's `name` pattern.
     naming: Naming,
     timeout: Option<Duration>,
@@ -150,14 +151,14 @@ impl SftpTransport {
     /// Speak to the server at `endpoint` — `sftp://host:port/dir` or
     /// `host:port` — as no one, presenting nothing, until
     /// [`Self::as_user`], [`Self::with_password`], [`Self::with_key`] or
-    /// the secret its Location names ([`Configured::secured_by`]).
+    /// the identity it is handed ([`Configured::presenting`]).
     #[must_use]
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
             user: String::new(),
             credential: None,
-            secured: None,
+            presenting: None,
             naming: Naming::default(),
             timeout: None,
             pins: Arc::new(Pinned::in_memory()),
@@ -221,35 +222,47 @@ impl SftpTransport {
         })
     }
 
-    /// What it authenticates with now: the secret its Location names, read
-    /// at this connection, or the credential it was built with; nothing
-    /// where it has neither.
-    fn presented(&self) -> Result<Option<Credential>> {
-        let Some(secured) = &self.secured else {
-            return Ok(self.credential.clone());
+    /// Who it logs in as now, and what it authenticates with, read at this
+    /// connection: a Party's key, presented in SSH public key user
+    /// authentication, else its password, for the user its identity's value
+    /// names; the Location's own secret, whose kind decides, for the
+    /// address's user; else the credential it was built with, nothing where
+    /// it has none.
+    fn presented(&self) -> Result<(String, Option<Credential>)> {
+        let held = self.presenting.as_ref().and_then(|presenting| {
+            presenting
+                .framed(transport::Frame::Ssh)
+                .map(|(held, _)| held)
+                .or_else(|| presenting.password())
+        });
+        let Some(presented) = held else {
+            return Ok((self.user.clone(), self.credential.clone()));
         };
-        let secret = secured.secret()?;
-        match secret.kind() {
-            SecretKind::Password => Ok(Some(Credential::Password(secret.text().to_string()))),
+        let secret = presented.secret("sftp")?;
+        let name = presented.secured().name();
+        let credential = match secret.kind() {
+            SecretKind::Password => Credential::Password(secret.text().to_string()),
             SecretKind::Key => ssh::private_key::ed25519(secret.text())
-                .map(|key| Some(Credential::PublicKey(Box::new(key))))
+                .map(|key| Credential::PublicKey(Box::new(key)))
                 .map_err(|refused| {
-                    let name = secured.name();
                     TransportError::permanent(format!("the secret '{name}': {refused}"))
-                }),
-            SecretKind::Certificate => Err(TransportError::permanent(format!(
-                "the secret '{}' is a certificate; sftp presents a password or a key",
-                secured.name()
-            ))),
-        }
+                })?,
+            SecretKind::Certificate => {
+                return Err(TransportError::permanent(format!(
+                    "the secret '{name}' is a certificate; sftp presents a password or a key"
+                )));
+            }
+        };
+        Ok((presented.user(&self.user).to_string(), Some(credential)))
     }
 
     /// Connect and authenticate, as both `send` and `receive` do.
     fn connect(&self, address: &str) -> Result<Client> {
+        let (user, credential) = self.presented()?;
         Client::connect(
             address,
-            &self.user,
-            self.presented()?.as_ref(),
+            &user,
+            credential.as_ref(),
             (self.timeout, &self.pins),
         )
     }
@@ -259,6 +272,12 @@ impl SftpTransport {
 impl Configured for SftpTransport {
     const SETTINGS: &'static Settings = declaration::SETTINGS;
     const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
+
+    /// A key or a password: a Party's identity presented in SSH public key
+    /// user authentication, preferred, or in a login, each logging in as
+    /// the user its value names; the Location's own secret, whose kind
+    /// decides, as the address's user.
+    const FRAMES: &'static [transport::Frame] = &[transport::Frame::Ssh, transport::Frame::Login];
 
     /// The whole address: its user part is the user it logs in as.
     fn own_terms(address: &str) -> &str {
@@ -303,10 +322,10 @@ impl Configured for SftpTransport {
         self
     }
 
-    /// The password or the key the Location's secret holds, read at each
-    /// connection.
-    fn secured_by(mut self, secured: Secured) -> Result<Self> {
-        self.secured = Some(secured);
+    /// The password or the key the identity it is handed holds, read at
+    /// each connection.
+    fn presenting(mut self, presenting: Presenting) -> Result<Self> {
+        self.presenting = Some(presenting);
         Ok(self)
     }
 }

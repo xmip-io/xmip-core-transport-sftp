@@ -321,11 +321,11 @@ mod tests {
 
     #[test]
     fn a_location_presents_the_key_its_secret_holds_and_says_one_not_set() {
-        use transport::{Configured as _, Secured, Transport as _};
+        use transport::{Configured as _, Presenting, Secured, Transport as _};
         let name = xcore::SecretName::new("partner-x.sftp").expect("a name");
         let unset = Secured::new(name.clone(), std::sync::Arc::new(One(None)));
         let near = crate::SftpTransport::new("127.0.0.1:9")
-            .secured_by(unset)
+            .presenting(Presenting::own(unset, Vec::new()))
             .expect("kept");
         let refused = near.send("probe.bin", b"x").expect_err("not set");
         assert!(
@@ -349,7 +349,7 @@ mod tests {
         let near = crate::SftpTransport::new(address)
             .as_user("party")
             .timing_out_after(secs(5))
-            .secured_by(set)
+            .presenting(Presenting::own(set, Vec::new()))
             .expect("kept");
         near.send("probe.bin", b"keyed").expect("sent");
         drop(near);
@@ -359,5 +359,63 @@ mod tests {
             served.who.fingerprint.map(|f| f.to_string()),
             Some(expected.to_string())
         );
+    }
+
+    /// A Party's key under `ssh-key` logs in as the user its identity's
+    /// value names, never the address's, and a secret of another kind
+    /// under it is refused without its value said (ADR-0019, clause 3,
+    /// amendment 2026-12-03).
+    #[test]
+    fn a_partys_key_logs_in_as_its_user_and_never_says_its_secret() {
+        use transport::secured::Kept;
+        use transport::{Configured as _, Transport as _};
+        let host = kex::fresh_ed25519();
+        let auth = kex::fresh_ed25519();
+        let kept = std::sync::Arc::new(Kept::default());
+        let pem = ssh::private_key::written(&auth);
+        kept.set("party-x.sftp", xcore::SecretKind::Key, &pem);
+        let party = kept.party(
+            "party-x",
+            &[(transport::Frame::Ssh, "party-x-user", "party-x.sftp")],
+        );
+        assert!(!format!("{party:?}").contains(&pem), "{party:?}");
+        let check = crate::fixture::keyed("party-x-user", &auth);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr").to_string();
+        let far = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            stream.set_read_timeout(Some(secs(5))).expect("timeout");
+            serve(stream, &host, Files::new(), &check)
+        });
+        let near = crate::SftpTransport::new(address)
+            .as_user("orders")
+            .timing_out_after(secs(5))
+            .presenting(party)
+            .expect("kept");
+        near.send("probe.bin", b"keyed")
+            .expect("sent as the Party's user");
+        drop(near);
+        let served = far.join().expect("thread").expect("served");
+        assert_eq!(served.who.user, "party-x-user");
+        let expected = ssh::key::PublicKey::ed25519(&auth.verifying_key()).fingerprint();
+        assert_eq!(
+            served.who.fingerprint.map(|f| f.to_string()),
+            Some(expected.to_string())
+        );
+
+        let drawn = Kept::drawn();
+        kept.set("party-x.typed", xcore::SecretKind::Password, &drawn);
+        let mistyped = kept.party(
+            "party-x",
+            &[(transport::Frame::Ssh, "party-x-user", "party-x.typed")],
+        );
+        let near = crate::SftpTransport::new("127.0.0.1:9")
+            .presenting(mistyped)
+            .expect("kept");
+        let refused = near
+            .send("probe.bin", b"x")
+            .expect_err("a password under ssh-key");
+        assert!(!refused.message.contains(&drawn), "{refused}");
+        assert!(refused.message.contains("party-x.typed"), "{refused}");
     }
 }
