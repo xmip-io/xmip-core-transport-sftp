@@ -25,8 +25,18 @@
 //! (`architecture.toml`) — and admits a login only where the check it is
 //! handed (`net::login::Check`) admits it: a password, or a key whose
 //! signature verified, for the user it names. The loopback's checks the one
-//! login its own near end presents (`Credential::admitted_as`), the
-//! System Tests' asks `authenticate/password` and `authenticate/ssh-key`.
+//! password its own near end was built with, the System Tests' asks
+//! `authenticate/password` and `authenticate/ssh-key`.
+//!
+//! **Outward it presents through the mechanisms' presenters** (ADR-0019
+//! clause 3 and ADR-0068, amendments 2026-12-04): a key by ssh-key's, in
+//! SSH public key user authentication, which offers its algorithm and
+//! public key and signs the signed data this end lays out
+//! ([`Credential::Key`]); a password by password's, in a login. The
+//! Location's own secret goes out in either ([`Configured::OWN`]), its kind
+//! choosing. The transport frames the requests and never holds the key;
+//! until 2026-12-04 it read an Ed25519 key from its secret and signed
+//! with it here.
 //!
 //! Where the client authenticated by a public key, the far end promotes the
 //! peer onto the arrival for the identity gate that follows: the origin URI
@@ -81,9 +91,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "default")]
-use ed25519_dalek::SigningKey;
-
-#[cfg(feature = "default")]
 pub use client::{Client, Credential};
 #[cfg(feature = "default")]
 pub use connection::Connection;
@@ -105,10 +112,9 @@ use transport::file_name::Naming;
 use transport::loopback::LOOPBACK_TIMEOUT;
 #[cfg(feature = "default")]
 use transport::{
-    Arrived, Configured, Directions, NodeStart, Pinned, Pool, Presenting, ResourceClaim, Transport,
+    Arrived, Channel, Configured, Directions, Form, Frame, NodeStart, Pinned, Pool, Presenting,
+    ResourceClaim, Transport,
 };
-#[cfg(feature = "default")]
-use xcore::SecretKind;
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
@@ -118,13 +124,14 @@ pub struct SftpTransport {
     endpoint: String,
     /// Who it logs in as: the address's user, no one where it names none.
     user: String,
-    /// What a test or a tool built it to present; nothing where it was
-    /// given none, which a server that checks who logs in turns down.
-    credential: Option<Credential>,
-    /// The identity it is handed, read as it connects: a password or a
-    /// key, presented in place of `credential` — the Location's own
-    /// secret, a Party's or Xmip's own (ADR-0019, amendment 2026-10-29,
-    /// and clause 3, amendment 2026-12-03).
+    /// The password a test or a tool built it to present; nothing where it
+    /// was given none, which a server that checks who logs in turns down.
+    password: Option<String>,
+    /// The identity it is handed, read as it connects: a key or a
+    /// password, presented in place of `password` by its mechanism's
+    /// presenter — the Location's own secret, a Party's (ADR-0019,
+    /// amendment 2026-10-29, and clause 3, amendments 2026-12-03 and
+    /// 2026-12-04).
     presenting: Option<Presenting>,
     /// How a send names the file it puts: its Location's `name` pattern.
     naming: Naming,
@@ -144,20 +151,16 @@ pub struct SftpTransport {
 
 #[cfg(feature = "default")]
 impl SftpTransport {
-    /// The fixed key the loopback authenticates with, so its arrivals carry a
-    /// stable fingerprint without drawing randomness at construction.
-    const LOOPBACK_SEED: [u8; 32] = [0x7c; 32];
-
     /// Speak to the server at `endpoint` — `sftp://host:port/dir` or
     /// `host:port` — as no one, presenting nothing, until
-    /// [`Self::as_user`], [`Self::with_password`], [`Self::with_key`] or
-    /// the identity it is handed ([`Configured::presenting`]).
+    /// [`Self::as_user`], [`Self::with_password`] or the identity it is
+    /// handed ([`Configured::presenting`]).
     #[must_use]
     pub fn new(endpoint: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
             user: String::new(),
-            credential: None,
+            password: None,
             presenting: None,
             naming: Naming::default(),
             timeout: None,
@@ -184,25 +187,19 @@ impl SftpTransport {
     /// Authenticate with this password.
     #[must_use]
     pub fn with_password(mut self, password: impl Into<String>) -> Self {
-        self.credential = Some(Credential::Password(password.into()));
-        self
-    }
-
-    /// Authenticate with this key, so the peer can be held to its fingerprint.
-    #[must_use]
-    pub fn with_key(mut self, key: SigningKey) -> Self {
-        self.credential = Some(Credential::PublicKey(Box::new(key)));
+        self.password = Some(password.into());
         self
     }
 
     /// Both ends on this machine: an ephemeral local port, the loopback
-    /// timeout, and the user `xmip` with a fixed key, so every arrival
-    /// carries the same fingerprint.
+    /// timeout, and the user `xmip` with a password drawn for this pair,
+    /// never one written down, which its far end admits alone. A key goes
+    /// out by ssh-key's presenter, which a transport never links (ADR-0068).
     #[must_use]
     pub fn loopback() -> Self {
         Self::new("127.0.0.1:0")
             .as_user("xmip")
-            .with_key(SigningKey::from_bytes(&Self::LOOPBACK_SEED))
+            .with_password(codec::hex::encode(&codec::random::array::<16>()))
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
 
@@ -223,35 +220,37 @@ impl SftpTransport {
     }
 
     /// Who it logs in as now, and what it authenticates with, read at this
-    /// connection: a Party's key, presented in SSH public key user
-    /// authentication, else its password, for the user its identity's value
-    /// names; the Location's own secret, whose kind decides, for the
-    /// address's user; else the credential it was built with, nothing where
+    /// connection: the identity it is handed, each through its mechanism's
+    /// presenter — a Party's key, presented in SSH public key user
+    /// authentication, before its password, for the user its identity's
+    /// value names; the Location's own secret, whose kind decides, for the
+    /// address's user — else the password it was built with, nothing where
     /// it has none.
     fn presented(&self) -> Result<(String, Option<Credential>)> {
-        let held = self.presenting.as_ref().and_then(|presenting| {
-            presenting
-                .framed(transport::Frame::Ssh)
-                .map(|(held, _)| held)
-                .or_else(|| presenting.password())
-        });
-        let Some(presented) = held else {
-            return Ok((self.user.clone(), self.credential.clone()));
+        let Some(presenting) = self.presenting.as_ref() else {
+            return Ok((
+                self.user.clone(),
+                self.password.clone().map(Credential::Password),
+            ));
         };
-        let secret = presented.secret("sftp")?;
-        let name = presented.secured().name();
-        let credential = match secret.kind() {
-            SecretKind::Password => Credential::Password(secret.text().to_string()),
-            SecretKind::Key => ssh::private_key::ed25519(secret.text())
-                .map(|key| Credential::PublicKey(Box::new(key)))
-                .map_err(|refused| {
-                    TransportError::permanent(format!("the secret '{name}': {refused}"))
-                })?,
-            SecretKind::Certificate => {
-                return Err(TransportError::permanent(format!(
-                    "the secret '{name}' is a certificate; sftp presents a password or a key"
-                )));
-            }
+        let Some((presented, _)) = presenting
+            .framed(Frame::Ssh)
+            .or_else(|| presenting.framed(Frame::Login))
+        else {
+            return Err(TransportError::permanent(format!(
+                "{} goes out neither in SSH public key authentication nor in a login, which \
+                 sftp carries",
+                presenting.whose()
+            )));
+        };
+        // SSH encrypts the line, and the server's host key is held to its
+        // pin before anything is presented (`Client::connect`).
+        let channel = Channel::protected();
+        let (form, presentation) = presented.exchange_held(&self.user, &channel, "sftp")?;
+        let credential = if form.frame == Frame::Ssh {
+            Credential::Key(presentation)
+        } else {
+            Credential::Password(presented.said_text_by(form, presentation, "sftp")?)
         };
         Ok((presented.user(&self.user).to_string(), Some(credential)))
     }
@@ -259,12 +258,7 @@ impl SftpTransport {
     /// Connect and authenticate, as both `send` and `receive` do.
     fn connect(&self, address: &str) -> Result<Client> {
         let (user, credential) = self.presented()?;
-        Client::connect(
-            address,
-            &user,
-            credential.as_ref(),
-            (self.timeout, &self.pins),
-        )
+        Client::connect(address, &user, credential, (self.timeout, &self.pins))
     }
 }
 
@@ -275,9 +269,18 @@ impl Configured for SftpTransport {
 
     /// A key or a password: a Party's identity presented in SSH public key
     /// user authentication, preferred, or in a login, each logging in as
-    /// the user its value names; the Location's own secret, whose kind
-    /// decides, as the address's user.
-    const FRAMES: &'static [transport::Frame] = &[transport::Frame::Ssh, transport::Frame::Login];
+    /// the user its value names.
+    const FRAMES: &'static [Frame] = &[Frame::Ssh, Frame::Login];
+
+    /// The Location's own secret, as the address's user: a key in SSH
+    /// public key user authentication (RFC 4252 section 7), by ssh-key's
+    /// presenter, or a password in a login, by password's — the secret's
+    /// kind choosing as each connection is made
+    /// (`transport::Presented::exchange_held`).
+    const OWN: &'static [Form] = &[
+        Form::new(Frame::Ssh, ssh::userauth::PUBLICKEY),
+        Form::new(Frame::Login, ""),
+    ];
 
     /// The whole address: its user part is the user it logs in as.
     fn own_terms(address: &str) -> &str {
@@ -322,8 +325,8 @@ impl Configured for SftpTransport {
         self
     }
 
-    /// The password or the key the identity it is handed holds, read at
-    /// each connection.
+    /// The key or the password the identity it is handed holds, presented
+    /// at each connection.
     fn presenting(mut self, presenting: Presenting) -> Result<Self> {
         self.presenting = Some(presenting);
         Ok(self)
@@ -420,6 +423,7 @@ impl Sited for SftpTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
     use transport::loopback::Loopback;
     use transport::socket;
     use xcore::lock::Locked;
@@ -754,21 +758,22 @@ mod tests {
             "{}",
             arrived.origin_uri
         );
+        // A password login: the key a public key login promotes is proven
+        // where a key is presented (`loopback.rs`).
         assert!(
-            arrived.origin_uri.contains("ssh.key=SHA256:"),
+            !arrived.origin_uri.contains("ssh.key="),
             "{}",
             arrived.origin_uri
         );
-        assert!(
-            arrived.origin_uri.contains("ssh.signature="),
-            "{}",
-            arrived.origin_uri
-        );
-        assert!(
-            arrived.origin_uri.contains("ssh.session="),
-            "{}",
-            arrived.origin_uri
-        );
+    }
+
+    /// The loopback's password is drawn for each pair, never written down.
+    #[test]
+    fn the_loopbacks_password_is_drawn_for_each_pair() {
+        let (one, other) = (SftpTransport::loopback(), SftpTransport::loopback());
+
+        assert!(one.password.is_some());
+        assert_ne!(one.password, other.password);
     }
 
     #[test]

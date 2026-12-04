@@ -170,6 +170,9 @@ pub fn serving_each(
 mod tests {
     use super::*;
     use crate::client::{Client, Credential};
+    use authenticate::present::Presenter as _;
+    use ssh::key::{ECDSA_P256, ED25519, RSA};
+    use ssh::private_key::PrivateKey;
     use std::net::TcpListener;
     use std::time::Duration;
     use transport::Configured;
@@ -178,44 +181,53 @@ mod tests {
         Duration::from_secs(n)
     }
 
+    /// The key a test draws of `key_type`, and its presentation.
+    fn drawn(key_type: &str) -> (PrivateKey, Credential) {
+        let key = PrivateKey::drawn(key_type);
+        let credential = Credential::Key(crate::fixture::signing(&key));
+        (key, credential)
+    }
+
+    /// Each key type ssh-key presents signs in, the far end holding the
+    /// peer to its key: the signature algorithm and the key the
+    /// presentation offers are what goes on the wire.
     #[test]
     fn a_client_puts_a_file_and_the_far_end_keeps_it_with_the_peers_key() {
-        let host = kex::fresh_ed25519();
-        let auth = kex::fresh_ed25519();
-        let check = crate::fixture::keyed("xmip", &auth);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("addr").to_string();
-        let far = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            stream.set_read_timeout(Some(secs(5))).expect("timeout");
-            serve(stream, &host, Files::new(), &check)
-        });
-        let mut client = Client::connect(
-            &address,
-            "xmip",
-            Some(&Credential::PublicKey(Box::new(auth))),
-            (Some(secs(5)), &transport::Pinned::in_memory()),
-        )
-        .expect("connect");
-        client
-            .put("probe.bin", &transport::Outgoing::held(b"one exchange"))
-            .expect("put");
-        // Hung up, so the far end stops waiting for another channel.
-        drop(client);
-        let served = far.join().expect("thread").expect("served");
-        assert_eq!(
-            served.files.get("probe.bin").expect("kept"),
-            b"one exchange"
-        );
-        assert_eq!(served.who.user, "xmip");
-        assert!(
-            served
-                .who
-                .fingerprint
-                .expect("a key")
-                .to_string()
-                .starts_with("SHA256:")
-        );
+        for key_type in [ED25519, ECDSA_P256, RSA] {
+            let host = kex::fresh_ed25519();
+            let (auth, credential) = drawn(key_type);
+            let check = crate::fixture::keyed("xmip", &auth);
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let address = listener.local_addr().expect("addr").to_string();
+            let far = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().expect("accept");
+                stream.set_read_timeout(Some(secs(5))).expect("timeout");
+                serve(stream, &host, Files::new(), &check)
+            });
+            let mut client = Client::connect(
+                &address,
+                "xmip",
+                Some(credential),
+                (Some(secs(5)), &transport::Pinned::in_memory()),
+            )
+            .expect("connect");
+            client
+                .put("probe.bin", &transport::Outgoing::held(b"one exchange"))
+                .expect("put");
+            // Hung up, so the far end stops waiting for another channel.
+            drop(client);
+            let served = far.join().expect("thread").expect("served");
+            assert_eq!(
+                served.files.get("probe.bin").expect("kept"),
+                b"one exchange"
+            );
+            assert_eq!(served.who.user, "xmip");
+            assert_eq!(
+                served.who.fingerprint,
+                Some(auth.public().fingerprint()),
+                "{key_type}"
+            );
+        }
     }
 
     #[test]
@@ -257,7 +269,7 @@ mod tests {
     #[test]
     fn a_large_file_crosses_whole_through_many_write_chunks() {
         let host = kex::fresh_ed25519();
-        let auth = kex::fresh_ed25519();
+        let (auth, credential) = drawn(ED25519);
         let check = crate::fixture::keyed("xmip", &auth);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("addr").to_string();
@@ -270,7 +282,7 @@ mod tests {
         let mut client = Client::connect(
             &address,
             "xmip",
-            Some(&Credential::PublicKey(Box::new(auth))),
+            Some(credential),
             (Some(secs(10)), &transport::Pinned::in_memory()),
         )
         .expect("connect");
@@ -286,7 +298,7 @@ mod tests {
     #[test]
     fn a_key_that_signs_for_a_user_it_is_not_enrolled_for_is_turned_down() {
         let host = kex::fresh_ed25519();
-        let auth = kex::fresh_ed25519();
+        let (auth, credential) = drawn(ED25519);
         let check = crate::fixture::keyed("orders", &auth);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("addr").to_string();
@@ -298,7 +310,7 @@ mod tests {
         let Err(refused) = Client::connect(
             &address,
             "payroll",
-            Some(&Credential::PublicKey(Box::new(auth))),
+            Some(credential),
             (Some(secs(5)), &transport::Pinned::in_memory()),
         ) else {
             panic!("a key enrolled for another user logged in");
@@ -319,13 +331,30 @@ mod tests {
         }
     }
 
+    /// A far end admitting what `check` admits, once, and who it served.
+    fn far_end(check: net::login::Check) -> (String, std::thread::JoinHandle<Result<Served>>) {
+        let host = kex::fresh_ed25519();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr").to_string();
+        let far = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            stream.set_read_timeout(Some(secs(5))).expect("timeout");
+            serve(stream, &host, Files::new(), &check)
+        });
+        (address, far)
+    }
+
+    /// The Location's own secret goes out as its kind says, each by its
+    /// mechanism's presenter in the form sftp names (`Configured::OWN`): a
+    /// key in public key authentication, a password in a login, for the
+    /// address's user; and one not set is said so.
     #[test]
-    fn a_location_presents_the_key_its_secret_holds_and_says_one_not_set() {
-        use transport::{Configured as _, Presenting, Secured, Transport as _};
+    fn a_location_presents_the_key_or_password_its_secret_holds_and_says_one_not_set() {
+        use transport::{Configured as _, Secured, Transport as _};
         let name = xcore::SecretName::new("partner-x.sftp").expect("a name");
         let unset = Secured::new(name.clone(), std::sync::Arc::new(One(None)));
         let near = crate::SftpTransport::new("127.0.0.1:9")
-            .presenting(Presenting::own(unset, Vec::new()))
+            .presenting(crate::fixture::own(unset))
             .expect("kept");
         let refused = near.send("probe.bin", b"x").expect_err("not set");
         assert!(
@@ -333,60 +362,63 @@ mod tests {
             "{refused}"
         );
 
-        let host = kex::fresh_ed25519();
-        let auth = kex::fresh_ed25519();
-        let pem = ssh::private_key::written(&auth);
-        let secret = xcore::Secret::new(name.clone(), xcore::SecretKind::Key, pem.into_bytes());
-        let set = Secured::new(name, std::sync::Arc::new(One(Some(secret.expect("a key")))));
-        let check = crate::fixture::keyed("party", &auth);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("addr").to_string();
-        let far = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            stream.set_read_timeout(Some(secs(5))).expect("timeout");
-            serve(stream, &host, Files::new(), &check)
-        });
-        let near = crate::SftpTransport::new(address)
-            .as_user("party")
-            .timing_out_after(secs(5))
-            .presenting(Presenting::own(set, Vec::new()))
-            .expect("kept");
-        near.send("probe.bin", b"keyed").expect("sent");
-        drop(near);
-        let served = far.join().expect("thread").expect("served");
-        let expected = ssh::key::PublicKey::ed25519(&auth.verifying_key()).fingerprint();
-        assert_eq!(
-            served.who.fingerprint.map(|f| f.to_string()),
-            Some(expected.to_string())
-        );
+        let auth = PrivateKey::drawn(RSA);
+        let password = transport::secured::Kept::drawn();
+        for (kind, value, check) in [
+            (
+                xcore::SecretKind::Key,
+                auth.written(),
+                crate::fixture::keyed("party", &auth),
+            ),
+            (
+                xcore::SecretKind::Password,
+                password.clone(),
+                net::login::only("party", password.as_str()),
+            ),
+        ] {
+            let secret = xcore::Secret::new(name.clone(), kind, value.into_bytes());
+            let set = Secured::new(
+                name.clone(),
+                std::sync::Arc::new(One(Some(secret.expect("a secret")))),
+            );
+            let (address, far) = far_end(check);
+            let near = crate::SftpTransport::new(address)
+                .as_user("party")
+                .timing_out_after(secs(5))
+                .presenting(crate::fixture::own(set))
+                .expect("kept");
+            near.send("probe.bin", b"presented").expect("sent");
+            drop(near);
+            let served = far.join().expect("thread").expect("served");
+            assert_eq!(served.who.user, "party");
+            let expected = (kind == xcore::SecretKind::Key).then(|| auth.public().fingerprint());
+            assert_eq!(served.who.fingerprint, expected, "{kind}");
+        }
     }
 
     /// A Party's key under `ssh-key` logs in as the user its identity's
     /// value names, never the address's, and a secret of another kind
     /// under it is refused without its value said (ADR-0019, clause 3,
-    /// amendment 2026-12-03).
+    /// amendments 2026-12-03 and 2026-12-04).
     #[test]
     fn a_partys_key_logs_in_as_its_user_and_never_says_its_secret() {
         use transport::secured::Kept;
-        use transport::{Configured as _, Transport as _};
-        let host = kex::fresh_ed25519();
-        let auth = kex::fresh_ed25519();
+        use transport::{Configured as _, Presented, Presenting, Transport as _};
+        let auth = PrivateKey::drawn(ECDSA_P256);
         let kept = std::sync::Arc::new(Kept::default());
-        let pem = ssh::private_key::written(&auth);
+        let pem = auth.written();
         kept.set("party-x.sftp", xcore::SecretKind::Key, &pem);
-        let party = kept.party(
-            "party-x",
-            &[(transport::Frame::Ssh, "party-x-user", "party-x.sftp")],
-        );
+        let keyed = |secret: &str| {
+            let by: transport::presenting::By = (
+                std::sync::Arc::new(crate::fixture::Keyed),
+                crate::fixture::Keyed.forms()[0],
+            );
+            let held = Presented::new("party-x-user", kept.secured(secret), vec![by]);
+            Presenting::party("party-x", vec![held]).expect("an identity")
+        };
+        let party = keyed("party-x.sftp");
         assert!(!format!("{party:?}").contains(&pem), "{party:?}");
-        let check = crate::fixture::keyed("party-x-user", &auth);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("addr").to_string();
-        let far = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            stream.set_read_timeout(Some(secs(5))).expect("timeout");
-            serve(stream, &host, Files::new(), &check)
-        });
+        let (address, far) = far_end(crate::fixture::keyed("party-x-user", &auth));
         let near = crate::SftpTransport::new(address)
             .as_user("orders")
             .timing_out_after(secs(5))
@@ -397,25 +429,46 @@ mod tests {
         drop(near);
         let served = far.join().expect("thread").expect("served");
         assert_eq!(served.who.user, "party-x-user");
-        let expected = ssh::key::PublicKey::ed25519(&auth.verifying_key()).fingerprint();
-        assert_eq!(
-            served.who.fingerprint.map(|f| f.to_string()),
-            Some(expected.to_string())
-        );
+        assert_eq!(served.who.fingerprint, Some(auth.public().fingerprint()));
 
         let drawn = Kept::drawn();
         kept.set("party-x.typed", xcore::SecretKind::Password, &drawn);
-        let mistyped = kept.party(
-            "party-x",
-            &[(transport::Frame::Ssh, "party-x-user", "party-x.typed")],
-        );
         let near = crate::SftpTransport::new("127.0.0.1:9")
-            .presenting(mistyped)
+            .presenting(keyed("party-x.typed"))
             .expect("kept");
         let refused = near
             .send("probe.bin", b"x")
             .expect_err("a password under ssh-key");
         assert!(!refused.message.contains(&drawn), "{refused}");
-        assert!(refused.message.contains("party-x.typed"), "{refused}");
+        assert!(
+            refused
+                .message
+                .contains("'party-x.typed' is a password, and sftp presents a key"),
+            "{refused}"
+        );
+    }
+
+    /// An identity handed that goes out in neither of SSH's frames is
+    /// refused, never passed over for the password the transport was built
+    /// with.
+    #[test]
+    fn an_identity_in_no_frame_sftp_carries_is_refused_in_words() {
+        use transport::secured::Kept;
+        use transport::{Configured as _, Frame, Transport as _};
+        let kept = std::sync::Arc::new(Kept::default());
+        let party = kept.party("party-x", &[(Frame::Sasl, "party-x-user", "party-x.sasl")]);
+        let near = crate::SftpTransport::new("127.0.0.1:9")
+            .with_password("built")
+            .presenting(party)
+            .expect("kept");
+
+        let refused = near.send("probe.bin", b"x").expect_err("no frame");
+
+        assert!(
+            refused
+                .message
+                .contains("the Party 'party-x' goes out neither in SSH public key"),
+            "{refused}"
+        );
     }
 }

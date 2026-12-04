@@ -6,42 +6,60 @@
 
 use std::time::Duration;
 
-use ed25519_dalek::SigningKey;
-
-use net::login::{self, Check};
-use transport::Pinned;
+use net::NetError;
 use transport::error::Result;
 use transport::pool::{Pooled, alive};
-use transport::socket;
+use transport::{Exchange, Pinned, Step, socket};
 
 use ssh::channel::Channel;
 use ssh::kex;
 use ssh::key::PublicKey;
 use ssh::packet::Conn;
-use ssh::userauth;
+use ssh::userauth::{self, Signer};
 
 use crate::subsystem::{self, Sftp};
 
 /// How Xmip proves who it is to the far end.
-#[derive(Clone)]
 pub enum Credential {
     /// A password, presented in the clear over the encrypted channel.
     Password(String),
-    /// A key, which signs the session so the far end can hold the peer to it.
-    PublicKey(Box<SigningKey>),
+    /// A key, presented by its mechanism's presentation, ssh-key's
+    /// (`authenticate::present`; ADR-0068): it offers its algorithm and
+    /// public key, then signs the signed data this end lays out for them
+    /// (RFC 4252 section 7), so the far end can hold the peer to the key.
+    /// The key never reaches the transport.
+    Key(Box<dyn Exchange>),
 }
 
-impl Credential {
-    /// The check that admits `user` presenting this credential alone: what
-    /// a far end that knows its one client is handed (`net::login`).
-    #[must_use]
-    pub fn admitted_as(&self, user: impl Into<String>) -> Check {
-        match self {
-            Self::Password(secret) => login::only(user, secret.clone()),
-            Self::PublicKey(key) => {
-                login::only_key(user, PublicKey::ed25519(&key.verifying_key()).blob())
-            }
-        }
+/// A key's presentation, stepped as public key user authentication asks:
+/// first its offer, then its signature.
+struct Stepped(Box<dyn Exchange>);
+
+impl Signer for Stepped {
+    fn offer(&mut self) -> ssh::Result<Vec<u8>> {
+        said(
+            self.0
+                .step(&[])
+                .map_err(|refused| NetError::new(refused.message))?,
+        )
+    }
+
+    fn sign(&mut self, signed: &[u8]) -> ssh::Result<Vec<u8>> {
+        said(
+            self.0
+                .step(signed)
+                .map_err(|refused| NetError::new(refused.message))?,
+        )
+    }
+}
+
+/// What a step of a key's presentation says, where it says something.
+fn said(step: Step) -> ssh::Result<Vec<u8>> {
+    match step {
+        Step::Send(said) => Ok(said.bytes().to_vec()),
+        Step::Done => Err(NetError::new(
+            "the key's presentation ended before it signed",
+        )),
     }
 }
 
@@ -74,7 +92,7 @@ impl Client {
     pub fn connect(
         address: &str,
         user: &str,
-        credential: Option<&Credential>,
+        credential: Option<Credential>,
         (timeout, pins): (Option<Duration>, &Pinned),
     ) -> Result<Self> {
         let stream = socket::connect_tcp(address, timeout)?;
@@ -89,9 +107,10 @@ impl Client {
         )?;
         userauth::request_service(&mut conn)?;
         match credential {
-            Some(Credential::Password(secret)) => userauth::password(&mut conn, user, secret)?,
-            Some(Credential::PublicKey(key)) => {
-                userauth::public_key(&mut conn, user, key, &exchanged.session_id)?;
+            Some(Credential::Password(secret)) => userauth::password(&mut conn, user, &secret)?,
+            Some(Credential::Key(presentation)) => {
+                let mut signer = Stepped(presentation);
+                userauth::public_key(&mut conn, user, &exchanged.session_id, &mut signer)?;
             }
             None => userauth::none(&mut conn, user)?,
         }

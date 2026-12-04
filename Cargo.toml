@@ -25,13 +25,16 @@ tcp = { workspace = true, optional = true }
 # The names the peer's key, user, signature and session travel under, which
 # the identity gates read (context::property).
 context = { workspace = true, optional = true }
-# The key a Send Location authenticates with, and the far end's host key.
+# The far end's host key. A key a Location signs in with is ssh-key's
+# presenter's, handed in by the build (ADR-0068), never this crate's.
 ed25519-dalek = { version = "3", optional = true }
 # The estate's encoding primitives: the byte cursor and writer the SFTP
-# packets are built from, and the base 64 a signature rides in.
+# packets are built from, the base 64 a signature rides in, and the random
+# source the loopback's password is drawn from.
 codec = { workspace = true, optional = true }
-# SSH: the wire types, the transport layer, user authentication and the
-# session channel the SFTP subsystem runs over.
+# SSH: the wire types, the transport layer, user authentication — a key's
+# presentation signing through `ssh::userauth::Signer` — and the session
+# channel the SFTP subsystem runs over.
 ssh = { workspace = true, optional = true }
 # The most one file is read or held whole (`net::MAX_BODY`), and the one
 # refusal of a size over it (`net::ceiling`).
@@ -64,6 +67,11 @@ test = false
 # The loopback payloads the tests drive, from the capability's test support
 # and never a production build (ADR-0044).
 transport = { workspace = true, features = ["test-support"] }
+# The presenter's trait a stand-in for ssh-key's implements in the tests,
+# which never link a mechanism's module (ADR-0068).
+authenticate = { workspace = true }
+# A key of each type the tests draw and write as a `key` secret holds it.
+ssh = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

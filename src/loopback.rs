@@ -1,6 +1,13 @@
 //! SFTP at both ends on this machine (ADR-0051): a client putting one file
 //! into an in-process SSH server's directory, and taking the one file back as
 //! the arrival with the peer promoted onto it.
+//!
+//! The near end logs in with the password it was built with
+//! ([`SftpTransport::loopback`]); a key goes out by ssh-key's presenter,
+//! which a transport never links (ADR-0068), so the key a public key login
+//! promotes onto an arrival is proven by this crate's tests with a stand-in
+//! presenter and where the two meet. Until 2026-12-04 the loopback signed
+//! with a fixed Ed25519 key of its own.
 
 use std::fmt::Write as _;
 use std::net::{SocketAddr, TcpListener};
@@ -23,21 +30,24 @@ use crate::server::{self, Served};
 const PROBE: &str = "probe.bin";
 
 impl Loopback for SftpTransport {
+    /// The user it logged in as: a password login carries no key.
     fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Named(&[SSH_USER, SSH_KEY])
+        ArrivalIdentity::Named(&[SSH_USER])
     }
 
     /// A bound SSH server waiting for its one client, serving one
-    /// directory, admitting its near end's user with the one password or
-    /// key it presents, if it presents one. Bound through the tcp carrier
-    /// this transport is declared over.
+    /// directory, admitting its near end's user with the one password it
+    /// was built with, if it was built with one. Bound through the tcp
+    /// carrier this transport is declared over.
     fn far_end(&self) -> Result<Box<dyn FarEnd>> {
         let host = SigningKey::from_bytes(&[0x5e; 32]);
         let timeout = self.timeout;
         let check = self
-            .credential
+            .password
             .as_ref()
-            .map_or_else(login::nobody, |own| own.admitted_as(self.user.clone()));
+            .map_or_else(login::nobody, |password| {
+                login::only(self.user.clone(), password.clone())
+            });
         Ok(Box::new(Listening::new(
             move |listener: &TcpListener| {
                 let (stream, peer) = socket::accept_tcp(listener, timeout)?;
@@ -53,7 +63,7 @@ impl Loopback for SftpTransport {
         let near = SftpTransport {
             endpoint: address.to_string(),
             user: self.user.clone(),
-            credential: self.credential.clone(),
+            password: self.password.clone(),
             presenting: self.presenting.clone(),
             naming: self.naming.clone(),
             timeout: self.timeout,
@@ -100,6 +110,7 @@ fn arrival(peer: SocketAddr, served: &Served) -> Result<Taken> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use transport::LOOPBACK_TIMEOUT;
     use transport::payload::edge_payloads;
 
     #[test]
@@ -115,9 +126,41 @@ mod tests {
         }
     }
 
+    /// A near end presenting a key, by a stand-in for ssh-key's presenter,
+    /// to a far end holding it for its user: the arrival its far end makes
+    /// of that login.
+    fn signed_in() -> Taken {
+        let key = ssh::private_key::PrivateKey::drawn(ssh::key::ED25519);
+        let check = crate::fixture::keyed("xmip", &key);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address").to_string();
+        let far = std::thread::spawn(move || {
+            let (stream, peer) =
+                socket::accept_tcp(&listener, Some(LOOPBACK_TIMEOUT)).expect("accept");
+            let host = SigningKey::from_bytes(&[0x5e; 32]);
+            let files = crate::subsystem::Files::new();
+            arrival(
+                peer,
+                &server::serve(stream, &host, files, &check).expect("served"),
+            )
+        });
+        let mut client = crate::Client::connect(
+            &address,
+            "xmip",
+            Some(crate::Credential::Key(crate::fixture::signing(&key))),
+            (Some(LOOPBACK_TIMEOUT), &transport::Pinned::in_memory()),
+        )
+        .expect("signed in");
+        client
+            .put(PROBE, &transport::Outgoing::held(b"signed"))
+            .expect("put");
+        drop(client);
+        far.join().expect("far end").expect("an arrival")
+    }
+
     #[test]
     fn the_arrival_carries_what_the_key_signed_and_it_verifies_under_that_key() {
-        let arrived = SftpTransport::loopback().round(b"signed").expect("round");
+        let arrived = signed_in();
         let query = arrived.origin_uri.split_once('?').expect("a query").1;
         let field = |name: &str| {
             query
