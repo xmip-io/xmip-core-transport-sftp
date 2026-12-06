@@ -82,6 +82,8 @@ pub mod directory;
 mod fixture;
 #[cfg(feature = "default")]
 mod loopback;
+#[cfg(test)]
+mod openssh;
 #[cfg(feature = "default")]
 pub mod placing;
 #[cfg(feature = "default")]

@@ -31,6 +31,13 @@ protocol over the channel, its client and its in-process far end. Until
 signature less strictly than the gate (ADR-0050, amendments 2026-09-25 and
 2026-09-28).
 
+Against a third party's server, `src/openssh.rs` sends a file over
+`net::MAX_BODY` to an OpenSSH server and harvests it back, with every other
+file in the directory, where `XMIP_SFTP_OPENSSH` names the server as a
+Location's address and `XMIP_SFTP_OPENSSH_KEY` the private key's file; it
+says SKIPPED otherwise. Until 2026-12-06 this end's SSH had met no SSH but
+its own, and reached no third party's server.
+
 The far end serves channel after channel per connection, and `serving` serves every client a listener accepts at once over one shared directory (`transport::concurrent`): what several receiving nodes race at, as the System Tests' drop box does. It keeps what the claim leans on: an open with `EXCL` of an existing name, and a rename onto one, are refused, and a rename keeps the file's modification time. It offers OpenSSH's `posix-rename@openssh.com`, which replaces the name it renames onto, unless it is built to speak version 3 alone (`Directory::bare`), and lists the files directly in the folder a listing opens (`src/directory.rs`, `src/directory/rename.rs`).
 
 A Send Location puts on an SSH connection whose keys are exchanged and whose user is authenticated once per server and kept (`transport::Pool`), a channel per file, each closed from both ends; the far end serves channel after channel until the client hangs up. Until 2026-09-27 every put exchanged keys and authenticated. A put sends the Message a `WRITE` request (32 KiB) at a time as it is read from the Ledger, never whole in memory (`Sending::Streamed`, 2026-10-19), and a receive claims no more files of a listing than the runtime has room for, the rest left for the next harvest.
