@@ -31,7 +31,7 @@ protocol over the channel, its client and its in-process far end. Until
 signature less strictly than the gate (ADR-0050, amendments 2026-09-25 and
 2026-09-28).
 
-Against a third party's server, `src/openssh.rs` sends a file over
+Against a third party's server, `src/tests/openssh.rs` sends a file over
 `net::MAX_BODY` to an OpenSSH server and harvests it back, with every other
 file in the directory, where `XMIP_SFTP_OPENSSH` names the server as a
 Location's address and `XMIP_SFTP_OPENSSH_KEY` the private key's file; it

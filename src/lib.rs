@@ -82,8 +82,6 @@ pub mod directory;
 mod fixture;
 #[cfg(feature = "default")]
 mod loopback;
-#[cfg(test)]
-mod openssh;
 #[cfg(feature = "default")]
 pub mod placing;
 #[cfg(feature = "default")]
@@ -458,6 +456,8 @@ impl Sited for SftpTransport {
 
 #[cfg(test)]
 mod tests {
+    mod openssh;
+
     use super::*;
     use ed25519_dalek::SigningKey;
     use transport::loopback::Loopback;
