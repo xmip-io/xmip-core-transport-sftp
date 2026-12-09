@@ -105,7 +105,12 @@ impl Directory {
     fn touch(&mut self, name: &str) {
         let now = u32::try_from(SystemClock.unix_seconds().max(0)).unwrap_or(u32::MAX);
         self.newest = now.max(self.newest.saturating_add(1));
-        self.written.insert(name.to_string(), self.newest);
+        // A name written before keeps its key; only a new one is copied.
+        if let Some(written) = self.written.get_mut(name) {
+            *written = self.newest;
+        } else {
+            self.written.insert(name.to_string(), self.newest);
+        }
     }
 
     /// When `name` was last written; never, for a file it was given.
@@ -289,7 +294,8 @@ fn on_write(
     if let Err(refused) = ceiling::within(end, MAX_BODY, "Xmip holds of one file") {
         return status(id, FAILURE, &refused.message);
     }
-    let name = name.clone();
+    // The name is the handle's, read where it lies; the entry takes the one
+    // copy a key of its own asks.
     let file = directory.files.entry(name.clone()).or_default();
     if file.len() < end {
         file.resize(end, 0);
@@ -298,7 +304,7 @@ fn on_write(
     if let Some(written) = file.get_mut(offset..end) {
         written.copy_from_slice(data);
     }
-    directory.touch(&name);
+    directory.touch(name);
     status(id, OK, "written")
 }
 

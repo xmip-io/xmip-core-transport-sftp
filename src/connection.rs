@@ -353,9 +353,11 @@ impl Fetch {
         let chunks = if let Some(chunks) = &self.chunks {
             chunks
         } else {
+            // The name goes with the one request that reads it: a send that
+            // fails found the harvest gone, and every later one would too.
             let (chunks, receiving) = sync_channel(1);
             self.asking
-                .send(Request::Read(self.name.clone(), chunks))
+                .send(Request::Read(std::mem::take(&mut self.name), chunks))
                 .map_err(|SendError(_)| protocol_error("the receive's channel closed"))?;
             self.chunks.insert(receiving)
         };

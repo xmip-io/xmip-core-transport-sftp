@@ -119,7 +119,7 @@ pub use site::SftpSite;
 #[cfg(feature = "default")]
 pub use subsystem::Stamp;
 #[cfg(feature = "default")]
-use subsystem::joined;
+use subsystem::pieces;
 #[cfg(feature = "default")]
 use transport::claim::{Claimant, Claiming, Held, Site, Sited};
 #[cfg(feature = "default")]
@@ -418,7 +418,10 @@ impl Transport for SftpTransport {
     /// no peer: the key in play was Xmip's own.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let (authority, directory) = (self.authority(), self.directory());
-        let origin = |name: &str| format!("sftp://{authority}/{}", joined(directory, name));
+        let origin = |name: &str| {
+            let [directory, slash, name] = pieces(directory, name);
+            format!("sftp://{authority}/{directory}{slash}{name}")
+        };
         self.clients.exchange(
             authority,
             || self.connect(authority).map(Connection::new),

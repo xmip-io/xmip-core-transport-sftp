@@ -21,7 +21,6 @@
 //! Location of the node over that directory removes it as the node starts
 //! again (`transport::claim::Claimant::recover`).
 
-use codec::writer::ByteWriter;
 use ssh::SshWrite;
 use transport::Outgoing;
 use transport::claim::{Claimant, Placing};
@@ -29,7 +28,7 @@ use transport::error::Result;
 
 use crate::client::Client;
 use crate::packet::{EXTENDED, NO_SUCH_FILE, OK, refused};
-use crate::subsystem::Sftp;
+use crate::subsystem::{Sftp, write_joined};
 
 /// OpenSSH's rename that replaces a file lying under the new name at once,
 /// as `rename(2)` does, where version 3's `RENAME` refuses it: offered in
@@ -47,13 +46,11 @@ impl Sftp<'_, '_> {
     /// Where the server refused the rename, or the removal of the target.
     pub fn replace(&mut self, written: &str, target: &str) -> Result<()> {
         if self.posix_rename {
-            let mut rename = Vec::new();
-            rename
-                .u32_be(self.id())
-                .string(POSIX_RENAME.as_bytes())
-                .string(self.at(written).as_bytes())
-                .string(self.at(target).as_bytes());
-            return self.request(EXTENDED, &rename, "the rename over the target");
+            let directory = self.directory;
+            let out = self.requesting(EXTENDED).string(POSIX_RENAME.as_bytes());
+            write_joined(out, directory, written)?;
+            write_joined(out, directory, target)?;
+            return self.request("the rename over the target");
         }
         let status = self.rename(written, target)?;
         if status == OK {

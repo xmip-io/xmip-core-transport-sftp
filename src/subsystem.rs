@@ -8,9 +8,14 @@
 //!
 //! **A session works in its Location's directory**, `sftp://user@host/in`,
 //! as FTP changes to its own (`CWD`): SFTP has no current directory, so each
-//! name a request carries is joined to it ([`Sftp::at`]) and a listing lists
-//! it. Until 2026-12-05 the address's directory was not read, and a
+//! name a request carries is joined to it ([`write_joined`]) and a listing
+//! lists it. Until 2026-12-05 the address's directory was not read, and a
 //! Location sent to and took from the login's own folder (open problem 262).
+//!
+//! **Each request is written once.** Its length's room, its type and its
+//! body go into the one buffer the session keeps, the length is written in
+//! last, and the packet leaves in one write: no body is built only to be
+//! copied behind its frame.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,7 +29,7 @@ use ssh::channel::Channel;
 
 use crate::packet::{
     CLOSE, DATA, EOF, F_CREAT, F_EXCL, F_READ, F_WRITE, HANDLE, INIT, NAME, OK, OPEN, OPENDIR,
-    READ, READDIR, STATUS, VERSION, WRITE, code, entries, frame, handle_of, status_error, typed,
+    READ, READDIR, STATUS, VERSION, WRITE, code, entries, handle_of, status_error, typed,
 };
 
 /// The subsystem's name, which the channel asks for (RFC 4254 section 6.5).
@@ -55,9 +60,12 @@ pub struct Sftp<'a, 'conn> {
     next_id: u32,
     /// The directory every name is in, a path from where the login lands;
     /// empty where the Location's address names none.
-    directory: &'a str,
+    pub(crate) directory: &'a str,
     /// Whether the server offered [`crate::placing::POSIX_RENAME`].
     pub(crate) posix_rename: bool,
+    /// The request being written, kept between requests: its length's room,
+    /// its type and its body ([`Self::framing`]).
+    out: Vec<u8>,
 }
 
 /// The session's own state: its channel says nothing of itself.
@@ -83,10 +91,10 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
             next_id: 1,
             directory,
             posix_rename: false,
+            out: Vec::new(),
         };
-        let mut init = Vec::new();
-        init.u32_be(PROTOCOL);
-        sftp.send(INIT, &init)?;
+        sftp.framing(INIT).u32_be(PROTOCOL);
+        sftp.send()?;
         let (kind, body) = sftp.recv()?;
         let mut version = Cursor::new(&body);
         if kind != VERSION || version.u32_be()? != PROTOCOL {
@@ -102,12 +110,6 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
         Ok(sftp)
     }
 
-    /// `name` as a request carries it: in the session's directory.
-    #[must_use]
-    pub fn at(&self, name: &str) -> String {
-        joined(self.directory, name)
-    }
-
     /// Put `outgoing`'s body into the directory as `name`, a new file, a
     /// `WRITE` of [`CHUNK`] bytes at a time as it is read, never whole in
     /// memory; an empty body one empty `WRITE`. A send writes it beside its
@@ -119,16 +121,12 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     pub fn put(&mut self, name: &str, outgoing: &transport::Outgoing<'_>) -> Result<()> {
         let handle = self.open(name, F_WRITE | F_CREAT | F_EXCL)?;
         let mut offset = 0u64;
-        // Each WRITE's body, written into the one buffer.
-        let mut write = Vec::new();
         let written = outgoing.pieces(CHUNK, |chunk| {
-            write.clear();
-            write
-                .u32_be(self.id())
+            self.requesting(WRITE)
                 .string(handle.as_bytes())
                 .u64_be(offset)
                 .string(chunk);
-            self.request(WRITE, &write, "the write")?;
+            self.request("the write")?;
             offset = u64::try_from(chunk.len())
                 .ok()
                 .and_then(|read| offset.checked_add(read))
@@ -155,27 +153,27 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     /// # Errors
     /// Where the read was refused or the reply was not data.
     pub fn read_at(&mut self, handle: &str, offset: u64) -> Result<Option<Vec<u8>>> {
-        let mut read = Vec::new();
-        read.u32_be(self.id())
+        self.requesting(READ)
             .string(handle.as_bytes())
             .u64_be(offset)
             .u32_be(u32::try_from(CHUNK).unwrap_or(u32::MAX));
-        self.send(READ, &read)?;
-        let (kind, body) = self.recv()?;
+        self.send()?;
+        let mut packet = self.packet()?;
+        let (kind, body) = typed(&packet)?;
         match kind {
             DATA => {
-                let mut reader = Cursor::new(&body);
+                let mut reader = Cursor::new(body);
                 let _id = reader.u32_be()?;
                 let length = reader.string()?.len();
-                // The data kept where it arrived, read whole above: the id
-                // and its length, four bytes each, taken off its front.
-                let mut data = body;
-                drop(data.drain(..8));
-                data.truncate(length);
-                Ok(Some(data))
+                // The data kept where it arrived, read whole above: the
+                // type, the id and its length, nine bytes, taken off its
+                // front at once.
+                drop(packet.drain(..9));
+                packet.truncate(length);
+                Ok(Some(packet))
             }
-            STATUS if code(&body)? == EOF => Ok(None),
-            STATUS => Err(status_error(&body, "the read")),
+            STATUS if code(body)? == EOF => Ok(None),
+            STATUS => Err(status_error(body, "the read")),
             _ => Err(protocol_error("a reply that was neither data nor status")),
         }
     }
@@ -190,15 +188,13 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
             "" => ".",
             directory => directory,
         };
-        let mut opendir = Vec::new();
-        opendir.u32_be(self.id()).string(here.as_bytes());
-        self.send(OPENDIR, &opendir)?;
+        self.requesting(OPENDIR).string(here.as_bytes());
+        self.send()?;
         let handle = self.expect_handle()?;
         let mut names = Vec::new();
         loop {
-            let mut readdir = Vec::new();
-            readdir.u32_be(self.id()).string(handle.as_bytes());
-            self.send(READDIR, &readdir)?;
+            self.requesting(READDIR).string(handle.as_bytes());
+            self.send()?;
             let (kind, body) = self.recv()?;
             match kind {
                 NAME => names.extend(entries(&body)?),
@@ -213,13 +209,22 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     }
 
     pub(crate) fn open(&mut self, name: &str, flags: u32) -> Result<String> {
-        let mut open = Vec::new();
-        open.u32_be(self.id())
-            .string(self.at(name).as_bytes())
+        self.opening(name, flags)?;
+        self.send()?;
+        self.expect_handle()
+    }
+
+    /// An `OPEN` of `name` with `flags` and no attributes, framed for
+    /// [`Self::send`].
+    ///
+    /// # Errors
+    /// Where the name is longer than an SSH string holds.
+    pub(crate) fn opening(&mut self, name: &str, flags: u32) -> Result<()> {
+        let directory = self.directory;
+        write_joined(self.requesting(OPEN), directory, name)?
             .u32_be(flags)
             .u32_be(0);
-        self.send(OPEN, &open)?;
-        self.expect_handle()
+        Ok(())
     }
 
     /// Close the file or directory `handle` names.
@@ -227,9 +232,8 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     /// # Errors
     /// Where the server refused.
     pub fn close(&mut self, handle: &str) -> Result<()> {
-        let mut close = Vec::new();
-        close.u32_be(self.id()).string(handle.as_bytes());
-        self.request(CLOSE, &close, "the close")
+        self.requesting(CLOSE).string(handle.as_bytes());
+        self.request("the close")
     }
 
     fn expect_handle(&mut self) -> Result<String> {
@@ -241,8 +245,10 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
         }
     }
 
-    pub(crate) fn request(&mut self, kind: u8, body: &[u8], what: &str) -> Result<()> {
-        let status = self.status(kind, body, what)?;
+    /// Send the request framed in the kept buffer, and hold the server's
+    /// status to `OK`.
+    pub(crate) fn request(&mut self, what: &str) -> Result<()> {
+        let status = self.status(what)?;
         if code(&status)? == OK {
             Ok(())
         } else {
@@ -250,9 +256,10 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
         }
     }
 
-    /// The body of the status the server answered the request `kind` with.
-    pub(crate) fn status(&mut self, kind: u8, body: &[u8], what: &str) -> Result<Vec<u8>> {
-        self.send(kind, body)?;
+    /// Send the request framed in the kept buffer: the body of the status
+    /// the server answered it with.
+    pub(crate) fn status(&mut self, what: &str) -> Result<Vec<u8>> {
+        self.send()?;
         let (reply, body) = self.recv()?;
         if reply == STATUS {
             Ok(body)
@@ -269,15 +276,52 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
         id
     }
 
-    pub(crate) fn send(&mut self, kind: u8, body: &[u8]) -> Result<()> {
-        Ok(self.channel.write(&frame(kind, body)?)?)
+    /// The kept buffer begun as a packet of `kind`: room for its length,
+    /// then its type. The body is written after them, and the packet goes
+    /// with [`Self::send`].
+    pub(crate) fn framing(&mut self, kind: u8) -> &mut Vec<u8> {
+        self.out.clear();
+        self.out.u32_be(0).byte(kind)
+    }
+
+    /// [`Self::framing`] a request of `kind`, under the next id.
+    pub(crate) fn requesting(&mut self, kind: u8) -> &mut Vec<u8> {
+        let id = self.id();
+        self.framing(kind).u32_be(id)
+    }
+
+    /// The packet [`Self::framing`] began, its length written in, in one
+    /// write.
+    ///
+    /// # Errors
+    /// Where the packet is longer than its length prefix holds, or the
+    /// channel broke.
+    pub(crate) fn send(&mut self) -> Result<()> {
+        let Some(length) = self
+            .out
+            .len()
+            .checked_sub(4)
+            .and_then(|length| u32::try_from(length).ok())
+        else {
+            return Err(protocol_error(
+                "an SFTP packet longer than its length prefix holds",
+            ));
+        };
+        if let Some(prefix) = self.out.first_chunk_mut::<4>() {
+            *prefix = length.to_be_bytes();
+        }
+        Ok(self.channel.write(&self.out)?)
+    }
+
+    /// The next packet whole, its type first.
+    fn packet(&mut self) -> Result<Vec<u8>> {
+        self.channel
+            .read_frame()?
+            .ok_or_else(|| protocol_error("the channel closed before the reply was complete"))
     }
 
     pub(crate) fn recv(&mut self) -> Result<(u8, Vec<u8>)> {
-        let mut packet = self
-            .channel
-            .read_frame()?
-            .ok_or_else(|| protocol_error("the channel closed before the reply was complete"))?;
+        let mut packet = self.packet()?;
         let (kind, _) = typed(&packet)?;
         // The type taken off the front: the body stays where it arrived.
         packet.remove(0);
@@ -285,14 +329,39 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     }
 }
 
-/// `name` in `directory`, a path from where the login lands: `name` itself
-/// where the directory is empty or `name` a path from the root.
+/// `name` in `directory`, a path from where the login lands, as its pieces:
+/// the directory, a slash and `name`; `name` alone where the directory is
+/// empty or `name` a path from the root. Written where it is used, never
+/// joined into text of its own.
 #[must_use]
-pub fn joined(directory: &str, name: &str) -> String {
+pub(crate) fn pieces<'n>(directory: &'n str, name: &'n str) -> [&'n str; 3] {
     let directory = directory.trim_end_matches('/');
     if directory.is_empty() || name.starts_with('/') {
-        name.to_string()
+        ["", "", name]
     } else {
-        format!("{directory}/{name}")
+        [directory, "/", name]
     }
+}
+
+/// `name` in `directory`, as [`pieces`] names it, written onto `out` as an
+/// SSH string.
+///
+/// # Errors
+/// Where the path is longer than an SSH string holds.
+pub(crate) fn write_joined<'w>(
+    out: &'w mut Vec<u8>,
+    directory: &str,
+    name: &str,
+) -> Result<&'w mut Vec<u8>> {
+    let pieces = pieces(directory, name);
+    let length = pieces
+        .iter()
+        .try_fold(0_usize, |length, piece| length.checked_add(piece.len()))
+        .and_then(|length| u32::try_from(length).ok())
+        .ok_or_else(|| protocol_error("a path longer than an SSH string holds"))?;
+    out.u32_be(length);
+    for piece in pieces {
+        out.bytes(piece.as_bytes());
+    }
+    Ok(out)
 }
