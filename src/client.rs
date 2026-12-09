@@ -4,6 +4,7 @@
 //! Location lists the directory and reads each file, removing it once its
 //! receive cycle accepted it ([`crate::connection`]).
 
+use std::fmt;
 use std::time::Duration;
 
 use net::NetError;
@@ -31,35 +32,43 @@ pub enum Credential {
     Key(Box<dyn Exchange>),
 }
 
+/// Which kind it is, never the secret.
+impl fmt::Debug for Credential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password(_) => f.debug_tuple("Password").finish_non_exhaustive(),
+            Self::Key(_) => f.debug_tuple("Key").finish_non_exhaustive(),
+        }
+    }
+}
+
 /// A key's presentation, stepped as public key user authentication asks:
 /// first its offer, then its signature.
 struct Stepped(Box<dyn Exchange>);
 
 impl Signer for Stepped {
     fn offer(&mut self) -> ssh::Result<Vec<u8>> {
-        said(
-            self.0
-                .step(&[])
-                .map_err(|refused| NetError::new(refused.message))?,
-        )
+        self.said(&[])
     }
 
     fn sign(&mut self, signed: &[u8]) -> ssh::Result<Vec<u8>> {
-        said(
-            self.0
-                .step(signed)
-                .map_err(|refused| NetError::new(refused.message))?,
-        )
+        self.said(signed)
     }
 }
 
-/// What a step of a key's presentation says, where it says something.
-fn said(step: Step) -> ssh::Result<Vec<u8>> {
-    match step {
-        Step::Send(said) => Ok(said.bytes().to_vec()),
-        Step::Done => Err(NetError::new(
-            "the key's presentation ended before it signed",
-        )),
+impl Stepped {
+    /// What the presentation says to `challenge`, where it says something.
+    fn said(&mut self, challenge: &[u8]) -> ssh::Result<Vec<u8>> {
+        let step = self
+            .0
+            .step(challenge)
+            .map_err(|refused| NetError::new(refused.message))?;
+        match step {
+            Step::Send(said) => Ok(said.bytes().to_vec()),
+            Step::Done => Err(NetError::new(
+                "the key's presentation ended before it signed",
+            )),
+        }
     }
 }
 
@@ -68,6 +77,15 @@ fn said(step: Step) -> ssh::Result<Vec<u8>> {
 /// authentication once, a channel per file.
 pub struct Client {
     conn: Conn,
+}
+
+/// The socket alone: the connection's keys say nothing.
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("socket", self.conn.socket())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Pooled for Client {

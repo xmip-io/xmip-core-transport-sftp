@@ -25,10 +25,11 @@ use codec::writer::ByteWriter;
 use ssh::SshWrite;
 use transport::Outgoing;
 use transport::claim::{Claimant, Placing};
-use transport::error::{Result, protocol_error};
+use transport::error::Result;
 
 use crate::client::Client;
-use crate::subsystem::{EXTENDED, NO_SUCH_FILE, OK, Sftp};
+use crate::packet::{EXTENDED, NO_SUCH_FILE, OK, refused};
+use crate::subsystem::Sftp;
 
 /// OpenSSH's rename that replaces a file lying under the new name at once,
 /// as `rename(2)` does, where version 3's `RENAME` refuses it: offered in
@@ -72,13 +73,6 @@ impl Sftp<'_, '_> {
     }
 }
 
-/// The server's refusal of a step of the send.
-fn refused(what: &str, status: u32) -> transport::TransportError {
-    protocol_error(format!(
-        "the server refused {what} with SFTP status {status}"
-    ))
-}
-
 /// A send's file at the far end: the session it is written over, and the
 /// body it is written from.
 struct Beside<'s, 'a, 'c, 'o, 'b> {
@@ -98,6 +92,12 @@ impl Placing for Beside<'_, '_, '_, '_, '_> {
     }
 
     fn discard(&mut self, written: &str) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a file the remove leaves stays under the mark no receive takes, and the \
+                      node's Receive Location over the directory removes it as the node starts \
+                      again"
+        )]
         let _ = self.sftp.removed(written);
     }
 }

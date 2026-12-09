@@ -14,14 +14,15 @@ use std::cell::RefCell;
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use ssh::{SshRead, SshWrite};
+use ssh::SshWrite;
 use transport::claim::{ClaimSite, Listed, Restore, is_turn};
 use transport::error::{Result, protocol_error};
 
-use crate::subsystem::{
+use crate::packet::{
     ATTRS, F_CREAT, F_EXCL, F_WRITE, HANDLE, NO_SUCH_FILE, OK, OPEN, REMOVE, RENAME, STAT, STATUS,
-    Sftp, Stamp, code, stamp, status_error,
+    WRITE, code, handle_of, refused, stamp, status_error,
 };
+use crate::subsystem::{Sftp, Stamp};
 
 impl Sftp<'_, '_> {
     /// The status the server answered the request `kind` with.
@@ -100,17 +101,14 @@ impl Sftp<'_, '_> {
         if kind != HANDLE {
             return Err(protocol_error("a reply where a handle was due"));
         }
-        let mut reader = Cursor::new(&body);
-        let _id = reader.u32_be()?;
-        let handle = String::from_utf8(reader.string()?.to_vec())
-            .map_err(|_| protocol_error("a handle that is not UTF-8"))?;
+        let handle = handle_of(&body)?;
         let mut write = Vec::new();
         write
             .u32_be(self.id())
             .string(handle.as_bytes())
             .u64_be(0)
             .string(bytes);
-        self.request(crate::subsystem::WRITE, &write, "the write")?;
+        self.request(WRITE, &write, "the write")?;
         self.close(&handle)?;
         Ok(true)
     }
@@ -133,6 +131,7 @@ impl Sftp<'_, '_> {
 }
 
 /// The directory one open channel reaches.
+#[derive(Debug)]
 pub struct SftpSite<'s, 'a, 'c>(RefCell<&'s mut Sftp<'a, 'c>>);
 
 impl<'s, 'a, 'c> SftpSite<'s, 'a, 'c> {
@@ -202,9 +201,7 @@ impl ClaimSite for SftpSite<'_, '_, '_> {
     fn delete(&self, name: &str) -> Result<()> {
         match self.0.borrow_mut().removed(name)? {
             OK | NO_SUCH_FILE => Ok(()),
-            status => Err(protocol_error(format!(
-                "the server refused the remove of {name} with SFTP status {status}"
-            ))),
+            status => Err(refused(&format!("the remove of {name}"), status)),
         }
     }
 }

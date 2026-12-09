@@ -13,17 +13,17 @@ use transport::claim::{is_unfinished, may_arrive};
 use transport::error::Result;
 
 use super::{Directory, status};
+use crate::packet::{FAILURE, NO_SUCH_FILE, OK, OP_UNSUPPORTED, utf8};
 use crate::placing::POSIX_RENAME;
-use crate::subsystem::{FAILURE, NO_SUCH_FILE, OK, OP_UNSUPPORTED, utf8};
 
 /// `RENAME`: refused onto a name that exists, as version 3 says.
 pub(super) fn on_rename(reader: &mut Cursor<'_>, directory: &mut Directory) -> Result<Vec<u8>> {
     let id = reader.u32_be()?;
     let (from, to) = (utf8(reader.string()?)?, utf8(reader.string()?)?);
     if directory.files.contains_key(&to) {
-        return Ok(status(id, FAILURE, "the new name exists"));
+        return status(id, FAILURE, "the new name exists");
     }
-    Ok(moved(id, directory, &from, &to))
+    moved(id, directory, &from, &to)
 }
 
 /// `EXTENDED`: OpenSSH's rename, replacing what lies under the new name,
@@ -31,15 +31,15 @@ pub(super) fn on_rename(reader: &mut Cursor<'_>, directory: &mut Directory) -> R
 pub(super) fn on_extended(reader: &mut Cursor<'_>, directory: &mut Directory) -> Result<Vec<u8>> {
     let id = reader.u32_be()?;
     if reader.string()? != POSIX_RENAME.as_bytes() || directory.bare {
-        return Ok(status(id, OP_UNSUPPORTED, "an extension not offered"));
+        return status(id, OP_UNSUPPORTED, "an extension not offered");
     }
     let (from, to) = (utf8(reader.string()?)?, utf8(reader.string()?)?);
-    Ok(moved(id, directory, &from, &to))
+    moved(id, directory, &from, &to)
 }
 
 /// `from` moved to `to`, over what lies there, with when it was written;
 /// its owner told where it puts a sent file in place.
-fn moved(id: u32, directory: &mut Directory, from: &str, to: &str) -> Vec<u8> {
+fn moved(id: u32, directory: &mut Directory, from: &str, to: &str) -> Result<Vec<u8>> {
     let Some(bytes) = directory.files.remove(from) else {
         return status(id, NO_SUCH_FILE, "no such file");
     };
@@ -67,8 +67,8 @@ mod tests {
     use ssh::SshWrite;
 
     use super::super::{Directory, Told, answer};
+    use crate::packet::{EXTENDED, FAILURE, OK, OP_UNSUPPORTED, RENAME, code};
     use crate::placing::POSIX_RENAME;
-    use crate::subsystem::{EXTENDED, FAILURE, OK, OP_UNSUPPORTED, RENAME, code};
 
     /// The status `directory` answers renaming `from` to `to`, by
     /// OpenSSH's rename where `replacing`, else by version 3's.

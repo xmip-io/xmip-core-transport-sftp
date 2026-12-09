@@ -82,6 +82,10 @@ impl Loopback for SftpTransport {
 
 /// The one file the client put, as an arrival with the peer promoted onto its
 /// origin URI for the identity gate.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "writing into a String never fails"
+)]
 fn arrival(peer: SocketAddr, served: &Served) -> Result<Taken> {
     let (name, bytes) = served
         .files

@@ -83,6 +83,8 @@ mod fixture;
 #[cfg(feature = "default")]
 mod loopback;
 #[cfg(feature = "default")]
+mod packet;
+#[cfg(feature = "default")]
 pub mod placing;
 #[cfg(feature = "default")]
 pub mod server;
@@ -91,6 +93,8 @@ pub mod site;
 #[cfg(feature = "default")]
 pub mod subsystem;
 
+#[cfg(feature = "default")]
+use std::fmt;
 #[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
@@ -157,6 +161,24 @@ pub struct SftpTransport {
     claiming: Claiming<Stamp>,
 }
 
+/// Everything but the password's value: only whether it has one.
+#[cfg(feature = "default")]
+impl fmt::Debug for SftpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SftpTransport")
+            .field("endpoint", &self.endpoint)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "(set)"))
+            .field("presenting", &self.presenting)
+            .field("naming", &self.naming)
+            .field("timeout", &self.timeout)
+            .field("pins", &self.pins)
+            .field("clients", &self.clients)
+            .field("claiming", &self.claiming)
+            .finish()
+    }
+}
+
 #[cfg(feature = "default")]
 impl SftpTransport {
     /// Speak to the server at `endpoint` — `sftp://host:port/dir` or
@@ -214,8 +236,7 @@ impl SftpTransport {
     /// The authority `endpoint` names, or `endpoint` itself where it is bare.
     fn authority(&self) -> &str {
         Target::under(Self::SCHEMES, &self.endpoint)
-            .map(|named| (named.authority(), named.path()))
-            .map_or(self.endpoint.as_str(), |(authority, _)| authority)
+            .map_or(self.endpoint.as_str(), |named| named.authority())
     }
 
     /// The directory `endpoint` names, `in` of `sftp://host/in`, a path from
@@ -857,6 +878,11 @@ mod tests {
             for _ in 0..2 {
                 let (stream, _) =
                     socket::accept_tcp(&listener, Some(Duration::from_secs(5))).expect("accept");
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the second client hangs up at the host key it was not pinned to, \
+                              which ends its session in an error by design"
+                )]
                 let _ = server::serve_channels(
                     stream,
                     &host,

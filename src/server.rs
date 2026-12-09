@@ -31,6 +31,7 @@ use crate::directory;
 use crate::subsystem::{self, Files};
 
 /// What one served connection left behind: the files, and who the peer was.
+#[derive(Debug)]
 pub struct Served {
     /// The directory as it stands after the exchange.
     pub files: Files,
@@ -136,6 +137,11 @@ pub fn serving(
 ) -> Result<Concurrent> {
     Concurrent::start(listener, "sftp-session", move |stream| {
         if transport::socket::settle(&stream, timeout).is_ok() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a session that fails ends its own client's connection, which that \
+                          client is told by, and the others are served on"
+            )]
             let _ = serve_directory(stream, &host, &shared, (usize::MAX, &check));
         }
     })
@@ -161,6 +167,11 @@ pub fn serving_each(
 ) -> Result<Concurrent> {
     Concurrent::start(listener, "sftp-session", move |stream| {
         if transport::socket::settle(&stream, timeout).is_ok() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a session that fails ends its own client's connection, which that \
+                          client is told by, and the others are served on"
+            )]
             let _ = serve_chosen(stream, &host, &of, (usize::MAX, &check));
         }
     })

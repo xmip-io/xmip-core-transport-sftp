@@ -15,6 +15,7 @@
 mod rename;
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use xcore::lock::Locked;
 use xcore::{Clock, SystemClock};
@@ -26,12 +27,13 @@ use net::ceiling;
 use ssh::{SshRead, SshWrite};
 use transport::error::{Result, protocol_error};
 
-use crate::placing::POSIX_RENAME;
-use crate::subsystem::{
+use crate::packet::{
     ATTR_ACMODTIME, ATTR_SIZE, ATTRS, CLOSE, DATA, EOF, EXTENDED, F_EXCL, F_TRUNC, F_WRITE,
-    FAILURE, Files, HANDLE, INIT, NAME, NO_SUCH_FILE, OK, OPEN, OPENDIR, PROTOCOL, READ, READDIR,
-    REMOVE, RENAME, STAT, STATUS, VERSION, WRITE, frame, utf8,
+    FAILURE, HANDLE, INIT, NAME, NO_SUCH_FILE, OK, OPEN, OPENDIR, READ, READDIR, REMOVE, RENAME,
+    STAT, STATUS, VERSION, WRITE, frame, typed, utf8,
 };
+use crate::placing::POSIX_RENAME;
+use crate::subsystem::{Files, PROTOCOL};
 use ssh::channel::Channel;
 use transport::claim::may_arrive;
 
@@ -54,6 +56,18 @@ pub struct Directory {
     told: Option<Told>,
     /// Offers no extension, as a server that speaks version 3 alone.
     bare: bool,
+}
+
+/// Everything but who is told, a closure that says nothing of itself.
+impl fmt::Debug for Directory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Directory")
+            .field("files", &self.files)
+            .field("written", &self.written)
+            .field("newest", &self.newest)
+            .field("bare", &self.bare)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Directory {
@@ -109,13 +123,11 @@ impl Directory {
 pub fn serve(channel: &mut Channel<'_>, directory: &Mutex<Directory>) -> Result<()> {
     let mut handles: BTreeMap<String, Handle> = BTreeMap::new();
     let mut next = 0u64;
-    while let Some(body) = channel.read_frame()? {
-        let (kind, rest) = body
-            .split_first()
-            .ok_or_else(|| protocol_error("an SFTP packet with no type"))?;
+    while let Some(packet) = channel.read_frame()? {
+        let (kind, body) = typed(&packet)?;
         let reply = {
             let mut held = directory.locked();
-            answer(*kind, rest, &mut held, &mut handles, &mut next)?
+            answer(kind, body, &mut held, &mut handles, &mut next)?
         };
         channel.write(&reply)?;
     }
@@ -147,7 +159,7 @@ fn answer(
             if !directory.bare {
                 version.string(POSIX_RENAME.as_bytes()).string(b"1");
             }
-            Ok(frame(VERSION, &version))
+            frame(VERSION, &version)
         }
         OPEN => on_open(&mut reader, directory, handles, next),
         WRITE => on_write(&mut reader, directory, handles),
@@ -161,7 +173,7 @@ fn answer(
             let handle = format!("d{next}");
             *next += 1;
             handles.insert(handle.clone(), Handle::Dir(false, folder));
-            Ok(handle_reply(id, &handle))
+            handle_reply(id, &handle)
         }
         READDIR => on_readdir(&mut reader, directory, handles),
         CLOSE => {
@@ -173,16 +185,16 @@ fn answer(
             {
                 told(&name);
             }
-            Ok(status(id, OK, "closed"))
+            status(id, OK, "closed")
         }
         REMOVE => {
             let id = reader.u32_be()?;
             let name = utf8(reader.string()?)?;
             directory.written.remove(&name);
             if directory.files.remove(&name).is_some() {
-                Ok(status(id, OK, "removed"))
+                status(id, OK, "removed")
             } else {
-                Ok(status(id, NO_SUCH_FILE, "no such file"))
+                status(id, NO_SUCH_FILE, "no such file")
             }
         }
         RENAME => rename::on_rename(&mut reader, directory),
@@ -190,7 +202,7 @@ fn answer(
         STAT => {
             let id = reader.u32_be()?;
             let name = utf8(reader.string()?)?;
-            Ok(match directory.files.get(&name) {
+            match directory.files.get(&name) {
                 Some(bytes) => {
                     let modified = directory.modified(&name);
                     let mut body = Vec::new();
@@ -202,7 +214,7 @@ fn answer(
                     frame(ATTRS, &body)
                 }
                 None => status(id, NO_SUCH_FILE, "no such file"),
-            })
+            }
         }
         other => Err(protocol_error(format!("an SFTP request of type {other}"))),
     }
@@ -223,7 +235,7 @@ fn on_open(
     if flags & F_WRITE != 0 {
         let exists = directory.files.contains_key(&name);
         if exists && flags & F_EXCL != 0 {
-            return Ok(status(id, FAILURE, "the file exists"));
+            return status(id, FAILURE, "the file exists");
         }
         if !exists || flags & F_TRUNC != 0 {
             directory.files.insert(name.clone(), Vec::new());
@@ -233,9 +245,9 @@ fn on_open(
     } else if directory.files.contains_key(&name) {
         handles.insert(handle.clone(), Handle::Read(name));
     } else {
-        return Ok(status(id, NO_SUCH_FILE, "no such file"));
+        return status(id, NO_SUCH_FILE, "no such file");
     }
-    Ok(handle_reply(id, &handle))
+    handle_reply(id, &handle)
 }
 
 /// Write data at an offset into the file the handle names.
@@ -249,15 +261,11 @@ fn on_write(
     let offset = usize::try_from(reader.u64_be()?).unwrap_or(usize::MAX);
     let data = reader.string()?;
     let Some(Handle::Write(name)) = handles.get(&handle) else {
-        return Ok(status(
-            id,
-            FAILURE,
-            "a write to a handle not open for writing",
-        ));
+        return status(id, FAILURE, "a write to a handle not open for writing");
     };
     let end = offset.saturating_add(data.len());
     if let Err(refused) = ceiling::within(end, MAX_BODY, "Xmip holds of one file") {
-        return Ok(status(id, FAILURE, &refused.message));
+        return status(id, FAILURE, &refused.message);
     }
     let name = name.clone();
     let file = directory.files.entry(name.clone()).or_default();
@@ -266,7 +274,7 @@ fn on_write(
     }
     file[offset..end].copy_from_slice(data);
     directory.touch(&name);
-    Ok(status(id, OK, "written"))
+    status(id, OK, "written")
 }
 
 /// Read data at an offset from the file the handle names.
@@ -280,18 +288,14 @@ fn on_read(
     let offset = usize::try_from(reader.u64_be()?).unwrap_or(usize::MAX);
     let want = reader.u32_be()? as usize;
     let Some(Handle::Read(name)) = handles.get(&handle) else {
-        return Ok(status(
-            id,
-            FAILURE,
-            "a read from a handle not open for reading",
-        ));
+        return status(id, FAILURE, "a read from a handle not open for reading");
     };
     let file = directory.files.get(name).map_or_default(Vec::as_slice);
     if offset >= file.len() {
-        return Ok(status(id, EOF, "end of file"));
+        return status(id, EOF, "end of file");
     }
     let end = file.len().min(offset.saturating_add(want));
-    Ok(data_reply(id, &file[offset..end]))
+    data_reply(id, &file[offset..end])
 }
 
 /// List the directory once, then say end of directory.
@@ -305,24 +309,20 @@ fn on_readdir(
     match handles.get_mut(&handle) {
         Some(Handle::Dir(read, folder)) if !*read => {
             *read = true;
-            Ok(name_reply(id, directory, folder))
+            name_reply(id, directory, folder)
         }
-        Some(Handle::Dir(..)) => Ok(status(id, EOF, "end of directory")),
-        _ => Ok(status(
-            id,
-            FAILURE,
-            "a readdir on a handle that is not a directory",
-        )),
+        Some(Handle::Dir(..)) => status(id, EOF, "end of directory"),
+        _ => status(id, FAILURE, "a readdir on a handle that is not a directory"),
     }
 }
 
-fn handle_reply(id: u32, handle: &str) -> Vec<u8> {
+fn handle_reply(id: u32, handle: &str) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     body.u32_be(id).string(handle.as_bytes());
     frame(HANDLE, &body)
 }
 
-fn data_reply(id: u32, data: &[u8]) -> Vec<u8> {
+fn data_reply(id: u32, data: &[u8]) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     body.u32_be(id).string(data);
     frame(DATA, &body)
@@ -330,7 +330,7 @@ fn data_reply(id: u32, data: &[u8]) -> Vec<u8> {
 
 /// Every file directly in the folder whose names start `folder`, each by
 /// its name there, with its length and its modification time.
-fn name_reply(id: u32, directory: &Directory, folder: &str) -> Vec<u8> {
+fn name_reply(id: u32, directory: &Directory, folder: &str) -> Result<Vec<u8>> {
     let listed: Vec<(&String, &str, &Vec<u8>)> = directory
         .files
         .iter()
@@ -339,9 +339,10 @@ fn name_reply(id: u32, directory: &Directory, folder: &str) -> Vec<u8> {
             (!name.contains('/')).then_some((path, name, bytes))
         })
         .collect();
+    let count = u32::try_from(listed.len())
+        .map_err(|_| protocol_error("a listing of more names than SFTP's count holds"))?;
     let mut body = Vec::new();
-    body.u32_be(id)
-        .u32_be(u32::try_from(listed.len()).unwrap_or(u32::MAX));
+    body.u32_be(id).u32_be(count);
     for (path, name, bytes) in listed {
         let modified = directory.modified(path);
         body.string(name.as_bytes())
@@ -354,7 +355,7 @@ fn name_reply(id: u32, directory: &Directory, folder: &str) -> Vec<u8> {
     frame(NAME, &body)
 }
 
-fn status(id: u32, code: u32, message: &str) -> Vec<u8> {
+fn status(id: u32, code: u32, message: &str) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     body.u32_be(id)
         .u32_be(code)
@@ -366,7 +367,8 @@ fn status(id: u32, code: u32, message: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subsystem::{Stamp, code, entries};
+    use crate::packet::{code, entries};
+    use crate::subsystem::Stamp;
 
     fn open_write(files: &mut Directory, handles: &mut BTreeMap<String, Handle>) -> String {
         let mut open = Vec::new();

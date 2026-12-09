@@ -33,6 +33,7 @@ use crate::site::SftpSite;
 use crate::subsystem::{Sftp, Stamp};
 
 /// Where the client is.
+#[derive(Debug)]
 enum Line {
     Here(Client),
     /// Lent to the harvest of a receive whose arrivals await their verdict.
@@ -43,7 +44,7 @@ enum Line {
 
 /// A connected, authenticated client, kept by the pool and lent to one
 /// receive's harvest at a time.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Connection(Arc<Mutex<Line>>);
 
 /// What an arrival asks of its harvest.
@@ -143,6 +144,12 @@ impl Connection {
             move |verdicts| {
                 for (at, verdict) in verdicts.iter().enumerate() {
                     if verdict.is_none() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a return the far end refuses is held by the claim and \
+                                      tried again; one a broken harvest never made lies \
+                                      claimed until its node starts again"
+                        )]
                         let _ = told(&finishing, &letting_go[at], None);
                     }
                 }
@@ -194,7 +201,7 @@ fn harvesting(
             return Ok(Ended::Empty);
         }
         // The receive is waiting for it; nothing else can fail this send.
-        let _ = listed.send(Ok(taken));
+        reply(listed, Ok(taken));
         answering(sftp, claiming, requests).map(Ended::Answered)
     });
     let mut kept = line.locked();
@@ -203,12 +210,8 @@ fn harvesting(
             *kept = Line::Here(client);
             drop(kept);
             match ended {
-                Ended::Empty => {
-                    let _ = listed.send(Ok(Vec::new()));
-                }
-                Ended::Answered(Some(finished)) => {
-                    let _ = finished.send(());
-                }
+                Ended::Empty => reply(listed, Ok(Vec::new())),
+                Ended::Answered(Some(finished)) => reply(&finished, ()),
                 Ended::Answered(None) => {}
             }
         }
@@ -216,9 +219,19 @@ fn harvesting(
             *kept = Line::Broken;
             drop(kept);
             // Where the names went out already, nobody waits for this.
-            let _ = listed.send(Err(error));
+            reply(listed, Err(error));
         }
     }
+}
+
+/// `answer` sent to whoever asked through `asker`.
+fn reply<T>(asker: &SyncSender<T>, answer: T) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a send fails only where the asker let its end go, and then nobody waits for \
+                  the answer"
+    )]
+    let _ = asker.send(answer);
 }
 
 /// Answer what the arrivals ask, one at a time, until the last is let go:
@@ -233,7 +246,7 @@ fn answering(
             Request::Read(name, chunks) => reading(sftp, &name, &chunks)?,
             Request::Told(claimed, verdict, done) => {
                 let site = SftpSite::new(sftp);
-                let _ = done.send(claiming.told(&site, &claimed, verdict));
+                reply(&done, claiming.told(&site, &claimed, verdict));
             }
             Request::Finish(finished) => return Ok(Some(finished)),
         }
@@ -252,7 +265,7 @@ fn reading(
     let handle = match sftp.open_for_reading(name) {
         Ok(handle) => handle,
         Err(error) => {
-            let _ = chunks.send(Err(error));
+            reply(chunks, Err(error));
             return Ok(());
         }
     };
@@ -271,7 +284,7 @@ fn reading(
     };
     sftp.close(&handle)?;
     if let Some(ended) = ended {
-        let _ = chunks.send(ended);
+        reply(chunks, ended);
     }
     Ok(())
 }
@@ -291,7 +304,10 @@ fn told(asking: &Sender<Request>, claimed: &str, verdict: Option<Verdict>) -> Re
 fn finish(asking: &Sender<Request>) {
     let (done, finished) = sync_channel(1);
     if asking.send(Request::Finish(done)).is_ok() {
-        // An error is a harvest already ended: nothing to wait for.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "an error is a harvest already ended: nothing to wait for"
+        )]
         let _ = finished.recv();
     }
 }
