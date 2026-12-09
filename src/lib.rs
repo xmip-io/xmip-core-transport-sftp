@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 // SFTP packets from the far end are wire input: arithmetic and indexing on
 // them are checked.
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as files over SFTP. One file is one Stream, the peer
 //! that put it kept beside it.
