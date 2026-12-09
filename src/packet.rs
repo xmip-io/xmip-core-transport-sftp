@@ -59,9 +59,13 @@ pub(crate) fn frame(kind: u8, body: &[u8]) -> Result<Vec<u8>> {
     let length = body
         .len()
         .checked_add(1)
-        .and_then(|length| u32::try_from(length).ok())
-        .ok_or_else(|| protocol_error("an SFTP packet longer than its length prefix holds"))?;
-    let mut out = Vec::with_capacity(body.len().saturating_add(5));
+        .and_then(|length| u32::try_from(length).ok());
+    let (Some(length), Some(framed)) = (length, body.len().checked_add(5)) else {
+        return Err(protocol_error(
+            "an SFTP packet longer than its length prefix holds",
+        ));
+    };
+    let mut out = Vec::with_capacity(framed);
     out.u32_be(length).byte(kind).bytes(body);
     Ok(out)
 }
@@ -148,32 +152,34 @@ pub(crate) fn refused(what: &str, status: u32) -> TransportError {
 pub(crate) fn handle_of(body: &[u8]) -> Result<String> {
     let mut reader = Cursor::new(body);
     let _id = reader.u32_be()?;
-    String::from_utf8(reader.string()?.to_vec())
-        .map_err(|_| protocol_error("a handle that is not UTF-8"))
+    utf8(reader.string()?)
 }
 
-/// An SFTP name or handle as text.
+/// An SFTP name or handle as text, kept; one only read is read where it
+/// lies (`SshRead::text`).
 ///
 /// # Errors
 /// Where the bytes are not UTF-8.
 pub(crate) fn utf8(bytes: &[u8]) -> Result<String> {
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| protocol_error("an SFTP name or handle that is not UTF-8"))
+    str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|e| protocol_error(format!("an SFTP name or handle that is not UTF-8: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use ssh::SshWrite;
 
     #[test]
     fn a_framed_packet_carries_its_type_and_body_length() {
         let framed = frame(OPEN, b"abcd").expect("framed");
-        assert_eq!(&framed[..4], &5u32.to_be_bytes());
-        assert_eq!(framed[4], OPEN);
-        assert_eq!(&framed[5..], b"abcd");
-        assert_eq!(typed(&framed[4..]).expect("typed"), (OPEN, &b"abcd"[..]));
-        assert!(typed(&[]).is_err(), "a packet with no type");
+        let (length, packet) = framed.split_first_chunk::<4>().expect("a length");
+        assert_eq!(length, &5u32.to_be_bytes());
+        assert_eq!(typed(packet).expect("typed"), (OPEN, &b"abcd"[..]));
+        assert_matches!(typed(&[]), Err(_), "a packet with no type");
     }
 
     #[test]
@@ -216,7 +222,7 @@ mod tests {
 
     #[test]
     fn a_name_that_is_not_utf8_is_refused() {
-        assert!(utf8(&[0xff, 0xfe]).is_err());
+        assert_matches!(utf8(&[0xff, 0xfe]), Err(_));
         assert_eq!(utf8(b"probe.bin").expect("utf8"), "probe.bin");
     }
 }

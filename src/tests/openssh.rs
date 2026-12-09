@@ -40,11 +40,16 @@ fn digested(body: &mut dyn Read) -> (usize, String) {
     let mut piece = vec![0u8; 1 << 16];
     loop {
         let read = body.read(&mut piece).expect("read");
-        if read == 0 {
+        let read = piece
+            .get(..read)
+            .expect("no more read than the piece holds");
+        if read.is_empty() {
             return (length, codec::hex::encode(&hash.finish()));
         }
-        hash.update(&piece[..read]);
-        length += read;
+        hash.update(read);
+        length = length
+            .checked_add(read.len())
+            .expect("a length usize holds");
     }
 }
 

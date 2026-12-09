@@ -15,33 +15,33 @@ use xcore::{Mechanism, SecretKind};
 use crate::SftpTransport;
 
 /// The user the tests log in as.
-pub const USER: &str = "party";
+pub(crate) const USER: &str = "party";
 
 /// The password, drawn once a run.
-pub static SECRET: LazyLock<String> =
+pub(crate) static SECRET: LazyLock<String> =
     LazyLock::new(|| codec::hex::encode(&codec::random::array::<32>()));
 
 /// What a test's far end is handed: the one login.
-pub fn check() -> Check {
+pub(crate) fn check() -> Check {
     login::only(USER, SECRET.as_str())
 }
 
 /// What a test's far end is handed where its near end logs in as `user`
 /// with `key`: that key enrolled for that user alone.
-pub fn keyed(user: &str, key: &PrivateKey) -> Check {
+pub(crate) fn keyed(user: &str, key: &PrivateKey) -> Check {
     login::only_key(user, key.public().blob())
 }
 
 /// A near end for `address` presenting the one login.
-pub fn near(address: impl Into<String>) -> SftpTransport {
+pub(crate) fn near(address: impl Into<String>) -> SftpTransport {
     SftpTransport::new(address)
-        .as_user(USER)
+        .logging_in_as(USER)
         .with_password(SECRET.as_str())
 }
 
 /// A presentation of `key` as SSH public key authentication steps it: its
 /// offer, then a signature over whatever it is handed.
-pub fn signing(key: &PrivateKey) -> Box<dyn Exchange> {
+pub(crate) fn signing(key: &PrivateKey) -> Box<dyn Exchange> {
     Box::new(Signs {
         key: key.clone(),
         offered: false,
@@ -51,7 +51,7 @@ pub fn signing(key: &PrivateKey) -> Box<dyn Exchange> {
 /// The Location's own secret `secured`, going out in each form sftp
 /// presents it in, as the runtime hands it: a key by [`Keyed`], a password
 /// by a stand-in.
-pub fn own(secured: Secured) -> Presenting {
+pub(crate) fn own(secured: Secured) -> Presenting {
     let [key, password] = SftpTransport::OWN else {
         panic!("sftp presents its own secret in two forms");
     };
@@ -68,15 +68,16 @@ pub fn own(secured: Secured) -> Presenting {
 /// (ADR-0068): it reads the key its secret holds and signs what it is
 /// handed, so SSH's framing is proven here and what is signed is ssh-key's
 /// to check.
-pub struct Keyed;
+pub(crate) struct Keyed;
 
 impl Presenter for Keyed {
     fn mechanism(&self) -> Mechanism {
         transport::stand_in::mechanism()
     }
 
+    /// The key's form alone, the first sftp presents its own secret in.
     fn forms(&self) -> &'static [Form] {
-        &SftpTransport::OWN[..1]
+        SftpTransport::OWN.get(..1).unwrap_or_default()
     }
 
     fn present(

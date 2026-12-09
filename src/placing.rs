@@ -126,6 +126,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -171,15 +172,16 @@ mod tests {
     fn a_sent_file_is_renamed_into_place_whole_over_either_rename() {
         for directory in [Directory::default(), Directory::default().bare()] {
             let heard = Arc::new(Mutex::new(Vec::new()));
-            let (_far, shared, location) = far(directory, &heard);
+            let (serving, shared, location) = far(directory, &heard);
             let near = crate::fixture::near(location).timing_out_after(Duration::from_secs(10));
-            assert!(near.holds_back().is_some());
+            assert_matches!(near.holds_back(), Some(_));
             near.send("order.edi", b"ISA old").expect("sent");
             near.send("order.edi", b"ISA new").expect("sent over it");
             let (names, bytes) = lying(&shared);
             assert_eq!(names, ["in/order.edi"]);
             assert_eq!(bytes, b"ISA new");
             assert_eq!(*heard.locked(), ["in/order.edi", "in/order.edi"]);
+            serving.stop().expect("stopped");
         }
     }
 
@@ -188,7 +190,7 @@ mod tests {
     #[test]
     fn a_send_that_fails_leaves_the_target_and_nothing_beside_it() {
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let (_far, shared, location) = far(Directory::default(), &heard);
+        let (serving, shared, location) = far(Directory::default(), &heard);
         let near = crate::fixture::near(location).timing_out_after(Duration::from_secs(10));
         near.send("order.edi", b"ISA").expect("sent");
         let short = Outgoing::new(100_000, || Ok(Box::new(&b"ISA*00*"[..])));
@@ -197,5 +199,6 @@ mod tests {
         assert_eq!(names, ["in/order.edi"], "the written file removed");
         assert_eq!(bytes, b"ISA");
         assert_eq!(heard.locked().len(), 1, "told of the first send alone");
+        serving.stop().expect("stopped");
     }
 }

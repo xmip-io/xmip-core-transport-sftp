@@ -25,19 +25,6 @@ use crate::packet::{
 use crate::subsystem::{Sftp, Stamp};
 
 impl Sftp<'_, '_> {
-    /// The status the server answered the request `kind` with.
-    fn status_of(&mut self, kind: u8, body: &[u8], what: &str) -> Result<u32> {
-        self.send(kind, body)?;
-        let (reply, body) = self.recv()?;
-        if reply == STATUS {
-            code(&body)
-        } else {
-            Err(protocol_error(format!(
-                "a reply where a status for {what} was due"
-            )))
-        }
-    }
-
     /// Rename `from` to `to`: the status the server answered.
     ///
     /// # Errors
@@ -48,7 +35,7 @@ impl Sftp<'_, '_> {
             .u32_be(self.id())
             .string(self.at(from).as_bytes())
             .string(self.at(to).as_bytes());
-        self.status_of(RENAME, &rename, "the rename")
+        code(&self.status(RENAME, &rename, "the rename")?)
     }
 
     /// Remove `name`: the status the server answered.
@@ -58,7 +45,7 @@ impl Sftp<'_, '_> {
     pub fn removed(&mut self, name: &str) -> Result<u32> {
         let mut remove = Vec::new();
         remove.u32_be(self.id()).string(self.at(name).as_bytes());
-        self.status_of(REMOVE, &remove, "the remove")
+        code(&self.status(REMOVE, &remove, "the remove")?)
     }
 
     /// The stamp of `name`; `None` where there is no such file.
@@ -261,6 +248,11 @@ mod tests {
         let receivers = [receiver(far.address(), 0), receiver(far.address(), 1)];
         let shared = &shared;
         let took: Vec<Vec<Vec<u8>>> = std::thread::scope(|scope| {
+            #[expect(
+                clippy::needless_collect,
+                reason = "both receivers start before the first is joined, or they would take \
+                          the directory one after the other"
+            )]
             let racing: Vec<_> = receivers
                 .iter()
                 .map(|near| {
@@ -284,9 +276,14 @@ mod tests {
         let once: BTreeSet<&Vec<u8>> = all.iter().copied().collect();
         assert_eq!(all.len(), FILES, "every file taken, none twice");
         assert_eq!(once.len(), FILES);
+        far.stop().expect("stopped");
     }
 
     #[test]
+    #[expect(
+        clippy::mem_forget,
+        reason = "a node that dies runs no destructor: its claim is left unacknowledged"
+    )]
     fn a_starting_node_returns_the_claims_its_name_left_on_the_server() {
         let (far, shared) = server();
         let first = receiver(far.address(), 0);
@@ -314,5 +311,6 @@ mod tests {
             .expect("read");
         assert_eq!(taken.bytes, b"ISA");
         assert!(names(&shared).is_empty(), "accepted, removed");
+        far.stop().expect("stopped");
     }
 }

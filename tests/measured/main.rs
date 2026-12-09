@@ -11,11 +11,13 @@
 //!   most.
 
 use std::sync::LazyLock;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use net::login::{self, Check};
 use transport::Configured;
+use transport::error::Result;
 use transport::{Transport, socket};
 use xcore::latency::spread;
 use xmip_core_transport_sftp::{SftpTransport, server, subsystem};
@@ -42,22 +44,21 @@ fn check() -> Check {
 }
 
 /// A far end serving `files` on one connection until its client hangs up,
-/// and its address.
-fn far_end(files: subsystem::Files) -> (String, std::thread::JoinHandle<()>) {
-    let (listener, address) = socket::bind_tcp("127.0.0.1:0").expect("bind");
+/// and its address; the thread ends as its serving did.
+fn far_end(files: subsystem::Files) -> Result<(String, JoinHandle<Result<()>>)> {
+    let (listener, address) = socket::bind_tcp("127.0.0.1:0")?;
     let serving = std::thread::spawn(move || {
         let host = SigningKey::from_bytes(&[0x5e; 32]);
-        let (stream, _) =
-            socket::accept_tcp(&listener, Some(Duration::from_secs(5))).expect("accept");
-        server::serve_channels(stream, &host, files, (usize::MAX, &check())).expect("served");
+        let (stream, _) = socket::accept_tcp(&listener, Some(Duration::from_secs(5)))?;
+        server::serve_channels(stream, &host, files, (usize::MAX, &check())).map(drop)
     });
-    (address, serving)
+    Ok((address, serving))
 }
 
 /// A near end for `address` presenting the one login.
 fn near(address: impl Into<String>) -> SftpTransport {
     SftpTransport::new(address)
-        .as_user(USER)
+        .logging_in_as(USER)
         .with_password(SECRET.as_str())
         .timing_out_after(Duration::from_secs(5))
 }
@@ -66,7 +67,7 @@ fn near(address: impl Into<String>) -> SftpTransport {
 fn a_hundred_puts_take_five_milliseconds_each_at_most() {
     // A hundred: each put is a channel of its own, which is SFTP's.
     const SENDS: usize = 100;
-    let (address, serving) = far_end(subsystem::Files::new());
+    let (address, serving) = far_end(subsystem::Files::new()).expect("a far end");
     let near = near(address);
     let took = (0..SENDS)
         .map(|n| {
@@ -77,7 +78,7 @@ fn a_hundred_puts_take_five_milliseconds_each_at_most() {
         })
         .collect();
     drop(near);
-    serving.join().expect("far end");
+    serving.join().expect("far end").expect("served");
     let took = spread("a put", took);
     assert!(took.fastest_of_five < BUDGET, "{took:?}");
 }
@@ -88,7 +89,7 @@ fn a_hundred_harvests_take_five_milliseconds_each_at_most() {
     const RECEIVES: usize = 100;
     let mut files = subsystem::Files::new();
     files.insert("1.edi".to_string(), b"harvested".to_vec());
-    let (address, serving) = far_end(files);
+    let (address, serving) = far_end(files).expect("a far end");
     let near = near(address);
     let mut arrived = Vec::new();
     let took = (0..RECEIVES)
@@ -102,7 +103,7 @@ fn a_hundred_harvests_take_five_milliseconds_each_at_most() {
         .collect();
     assert_eq!(arrived.len(), 1);
     drop(near);
-    serving.join().expect("far end");
+    serving.join().expect("far end").expect("served");
     let took = spread("a harvest", took);
     assert!(took.fastest_of_five < BUDGET, "{took:?}");
 }

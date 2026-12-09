@@ -55,7 +55,7 @@ pub struct Sftp<'a, 'conn> {
     next_id: u32,
     /// The directory every name is in, a path from where the login lands;
     /// empty where the Location's address names none.
-    directory: String,
+    directory: &'a str,
     /// Whether the server offered [`crate::placing::POSIX_RENAME`].
     pub(crate) posix_rename: bool,
 }
@@ -77,11 +77,11 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     ///
     /// # Errors
     /// Where the server answered another version.
-    pub fn start(channel: &'a mut Channel<'conn>, directory: &str) -> Result<Self> {
+    pub fn start(channel: &'a mut Channel<'conn>, directory: &'a str) -> Result<Self> {
         let mut sftp = Self {
             channel,
             next_id: 1,
-            directory: directory.to_string(),
+            directory,
             posix_rename: false,
         };
         let mut init = Vec::new();
@@ -105,7 +105,7 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     /// `name` as a request carries it: in the session's directory.
     #[must_use]
     pub fn at(&self, name: &str) -> String {
-        joined(&self.directory, name)
+        joined(self.directory, name)
     }
 
     /// Put `outgoing`'s body into the directory as `name`, a new file, a
@@ -119,15 +119,20 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     pub fn put(&mut self, name: &str, outgoing: &transport::Outgoing<'_>) -> Result<()> {
         let handle = self.open(name, F_WRITE | F_CREAT | F_EXCL)?;
         let mut offset = 0u64;
+        // Each WRITE's body, written into the one buffer.
+        let mut write = Vec::new();
         let written = outgoing.pieces(CHUNK, |chunk| {
-            let mut write = Vec::new();
+            write.clear();
             write
                 .u32_be(self.id())
                 .string(handle.as_bytes())
                 .u64_be(offset)
                 .string(chunk);
             self.request(WRITE, &write, "the write")?;
-            offset += chunk.len() as u64;
+            offset = u64::try_from(chunk.len())
+                .ok()
+                .and_then(|read| offset.checked_add(read))
+                .ok_or_else(|| protocol_error("a file longer than SFTP's 2^64 bytes"))?;
             Ok(())
         });
         // Closed either way, so a part a failed write left can be removed.
@@ -161,7 +166,13 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
             DATA => {
                 let mut reader = Cursor::new(&body);
                 let _id = reader.u32_be()?;
-                Ok(Some(reader.string()?.to_vec()))
+                let length = reader.string()?.len();
+                // The data kept where it arrived, read whole above: the id
+                // and its length, four bytes each, taken off its front.
+                let mut data = body;
+                drop(data.drain(..8));
+                data.truncate(length);
+                Ok(Some(data))
             }
             STATUS if code(&body)? == EOF => Ok(None),
             STATUS => Err(status_error(&body, "the read")),
@@ -175,9 +186,9 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     /// # Errors
     /// Where the directory could not be opened or listed.
     pub fn list(&mut self) -> Result<Vec<Listed>> {
-        let here = match self.directory.as_str() {
-            "" => ".".to_string(),
-            directory => directory.to_string(),
+        let here = match self.directory {
+            "" => ".",
+            directory => directory,
         };
         let mut opendir = Vec::new();
         opendir.u32_be(self.id()).string(here.as_bytes());
@@ -231,12 +242,20 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     }
 
     pub(crate) fn request(&mut self, kind: u8, body: &[u8], what: &str) -> Result<()> {
+        let status = self.status(kind, body, what)?;
+        if code(&status)? == OK {
+            Ok(())
+        } else {
+            Err(status_error(&status, what))
+        }
+    }
+
+    /// The body of the status the server answered the request `kind` with.
+    pub(crate) fn status(&mut self, kind: u8, body: &[u8], what: &str) -> Result<Vec<u8>> {
         self.send(kind, body)?;
         let (reply, body) = self.recv()?;
-        if reply == STATUS && code(&body)? == OK {
-            Ok(())
-        } else if reply == STATUS {
-            Err(status_error(&body, what))
+        if reply == STATUS {
+            Ok(body)
         } else {
             Err(protocol_error(format!(
                 "a reply where a status for {what} was due"
@@ -255,12 +274,14 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
     }
 
     pub(crate) fn recv(&mut self) -> Result<(u8, Vec<u8>)> {
-        let packet = self
+        let mut packet = self
             .channel
             .read_frame()?
             .ok_or_else(|| protocol_error("the channel closed before the reply was complete"))?;
-        let (kind, body) = typed(&packet)?;
-        Ok((kind, body.to_vec()))
+        let (kind, _) = typed(&packet)?;
+        // The type taken off the front: the body stays where it arrived.
+        packet.remove(0);
+        Ok((kind, packet))
     }
 }
 

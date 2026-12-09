@@ -110,7 +110,7 @@ fn arrival(peer: SocketAddr, served: &Served) -> Result<Taken> {
             codec::base64::encode_unpadded(signed)
         );
     }
-    let mut taken = Taken::new(origin, bytes.clone()).from_peer(peer);
+    let mut taken = Taken::new(origin, bytes.clone()).observing_peer(peer);
     taken.observed.extend(observed);
     Ok(taken)
 }

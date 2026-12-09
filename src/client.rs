@@ -145,7 +145,7 @@ impl Client {
     pub(crate) fn with_subsystem<T>(
         &mut self,
         directory: &str,
-        work: impl FnOnce(&mut Sftp) -> Result<T>,
+        work: impl FnOnce(&mut Sftp<'_, '_>) -> Result<T>,
     ) -> Result<T> {
         let mut channel = Channel::open(&mut self.conn, subsystem::SUBSYSTEM)?;
         let outcome = {
