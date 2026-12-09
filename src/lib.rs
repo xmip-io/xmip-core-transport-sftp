@@ -477,20 +477,20 @@ mod tests {
 
     #[test]
     fn sftp_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(SftpTransport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [("timeout".to_string(), Given::Text("2s".to_string()))];
-        let built = SftpTransport::open("sftp://courier@host:22/in", Applies::Receive, &given)
+        use xcore::settings::given;
+        SftpTransport::SETTINGS.assert_sound();
+        let settings = [given("timeout", "2s")];
+        let built = SftpTransport::open("sftp://courier@host:22/in", Applies::Receive, &settings)
             .expect("configured");
         assert_eq!(built.authority(), "host:22");
         assert_eq!(built.user, "courier");
         assert_eq!(built.timeout, Some(Duration::from_secs(2)));
-        let password = [("password".to_string(), Given::Text("x".to_string()))];
+        let password = [given("password", "x")];
         let Err(refused) = SftpTransport::open("host:22", Applies::Send, &password) else {
             panic!("a password is a credential, not a setting");
         };
         assert!(refused.message.contains("\"password\""), "{refused}");
-        let user = [("user".to_string(), Given::Text("courier".to_string()))];
+        let user = [given("user", "courier")];
         assert!(
             SftpTransport::open("host:22", Applies::Send, &user).is_err(),
             "the user is the address's"
@@ -521,7 +521,7 @@ mod tests {
     #[test]
     fn each_message_is_put_under_its_own_name_and_a_folder_named_is_kept() {
         use transport::file_name::received_as;
-        use xcore::settings::Given;
+        use xcore::settings::given;
         const PUTS: usize = 5;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address").to_string();
@@ -533,10 +533,7 @@ mod tests {
             server::serve_channels(stream, &host, files, (PUTS, &crate::fixture::check()))
                 .expect("served")
         });
-        let given = [(
-            "name".to_string(),
-            Given::Text("order-{message}.edi".to_string()),
-        )];
+        let given = [given("name", "order-{message}.edi")];
         let location = format!("sftp://{}@{address}", crate::fixture::USER);
         let near = SftpTransport::open(&location, Applies::Send, &given)
             .expect("built")
