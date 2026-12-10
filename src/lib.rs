@@ -220,18 +220,6 @@ impl SftpTransport {
         self
     }
 
-    /// [`Self::logging_in_as`], under the name it had before 2026-12-09.
-    #[must_use]
-    #[expect(
-        clippy::wrong_self_convention,
-        reason = "kept until the System Tests' drop box (operation's \
-                  test/core/system-test/src/drop_box/far_ends.rs) calls logging_in_as, then \
-                  deleted"
-    )]
-    pub fn as_user(self, user: impl Into<String>) -> Self {
-        self.logging_in_as(user)
-    }
-
     /// Authenticate with this password.
     #[must_use]
     pub fn with_password(mut self, password: impl Into<String>) -> Self {

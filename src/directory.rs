@@ -10,8 +10,9 @@
 //! version 3 says, and a rename keeps the file's modification time
 //! ([`rename`]). A name holds its folders, `in/order.edi`, and a listing
 //! lists the files directly in the folder it opened, each by its name there,
-//! as a file system lists a directory.
+//! as a file system lists a directory ([`listing`]).
 
+mod listing;
 mod rename;
 
 use std::collections::BTreeMap;
@@ -29,8 +30,8 @@ use transport::error::{Result, protocol_error};
 
 use crate::packet::{
     ATTR_ACMODTIME, ATTR_SIZE, ATTRS, CLOSE, DATA, EOF, EXTENDED, F_EXCL, F_TRUNC, F_WRITE,
-    FAILURE, HANDLE, INIT, NAME, NO_SUCH_FILE, OK, OPEN, OPENDIR, READ, READDIR, REMOVE, RENAME,
-    STAT, STATUS, VERSION, WRITE, frame, typed, utf8,
+    FAILURE, HANDLE, INIT, NO_SUCH_FILE, OK, OPEN, OPENDIR, READ, READDIR, REMOVE, RENAME, STAT,
+    STATUS, VERSION, WRITE, frame, typed, utf8,
 };
 use crate::placing::POSIX_RENAME;
 use crate::subsystem::{Files, PROTOCOL};
@@ -179,22 +180,8 @@ fn answer(
         OPEN => on_open(&mut reader, directory, handles, next),
         WRITE => on_write(&mut reader, directory, handles),
         READ => on_read(&mut reader, directory, handles),
-        OPENDIR => {
-            let id = reader.u32_be()?;
-            let folder = match reader.text()?.trim_end_matches('/') {
-                "" | "." => String::new(),
-                path => format!("{path}/"),
-            };
-            let handle = handed('d', next)?;
-            let reply = handle_reply(id, &handle);
-            let listed = Handle::Dir {
-                listed: false,
-                folder,
-            };
-            handles.insert(handle, listed);
-            reply
-        }
-        READDIR => on_readdir(&mut reader, directory, handles),
+        OPENDIR => listing::on_opendir(&mut reader, handles, next),
+        READDIR => listing::on_readdir(&mut reader, directory, handles),
         CLOSE => {
             let id = reader.u32_be()?;
             let handle = reader.text()?;
@@ -334,24 +321,6 @@ fn on_read(
     data_reply(id, rest.get(..want).unwrap_or(rest))
 }
 
-/// List the directory once, then say end of directory.
-fn on_readdir(
-    reader: &mut Cursor<'_>,
-    directory: &Directory,
-    handles: &mut BTreeMap<String, Handle>,
-) -> Result<Vec<u8>> {
-    let id = reader.u32_be()?;
-    let handle = reader.text()?;
-    match handles.get_mut(handle) {
-        Some(Handle::Dir { listed, folder }) if !*listed => {
-            *listed = true;
-            name_reply(id, directory, folder)
-        }
-        Some(Handle::Dir { .. }) => status(id, EOF, "end of directory"),
-        _ => status(id, FAILURE, "a readdir on a handle that is not a directory"),
-    }
-}
-
 fn handle_reply(id: u32, handle: &str) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     body.u32_be(id).string(handle.as_bytes());
@@ -362,33 +331,6 @@ fn data_reply(id: u32, data: &[u8]) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     body.u32_be(id).string(data);
     frame(DATA, &body)
-}
-
-/// Every file directly in the folder whose names start `folder`, each by
-/// its name there, with its length and its modification time.
-fn name_reply(id: u32, directory: &Directory, folder: &str) -> Result<Vec<u8>> {
-    let listed: Vec<(&String, &str, &Vec<u8>)> = directory
-        .files
-        .iter()
-        .filter_map(|(path, bytes)| {
-            let name = path.strip_prefix(folder)?;
-            (!name.contains('/')).then_some((path, name, bytes))
-        })
-        .collect();
-    let count = u32::try_from(listed.len())
-        .map_err(|e| protocol_error(format!("more names than SFTP's count holds: {e}")))?;
-    let mut body = Vec::new();
-    body.u32_be(id).u32_be(count);
-    for (path, name, bytes) in listed {
-        let modified = directory.modified(path);
-        body.string(name.as_bytes())
-            .string(name.as_bytes())
-            .u32_be(ATTR_SIZE | ATTR_ACMODTIME)
-            .u64_be(bytes.len() as u64)
-            .u32_be(modified)
-            .u32_be(modified);
-    }
-    frame(NAME, &body)
 }
 
 fn status(id: u32, code: u32, message: &str) -> Result<Vec<u8>> {
@@ -405,7 +347,7 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
-    use crate::packet::{code, entries, handle_of};
+    use crate::packet::{NAME, code, entries, handle_of};
     use crate::subsystem::Stamp;
 
     /// A reply's type and body, past the frame's length.
