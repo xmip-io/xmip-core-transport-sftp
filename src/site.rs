@@ -8,46 +8,33 @@
 //! that exists (draft-ietf-secsh-filexfer-02, section 6.5), so a file dropped
 //! under the dropped name since is never replaced, and the claimed one is
 //! held until the name is free. Every name is the session's directory's,
-//! joined to it as the request is made ([`Sftp::at`]).
+//! joined to it as the request is written ([`write_joined`]).
 
 use std::cell::RefCell;
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
-use ssh::{SshRead, SshWrite};
+use ssh::SshWrite;
 use transport::claim::{ClaimSite, Listed, Restore, is_turn};
 use transport::error::{Result, protocol_error};
 
-use crate::subsystem::{
-    ATTRS, F_CREAT, F_EXCL, F_WRITE, HANDLE, NO_SUCH_FILE, OK, OPEN, REMOVE, RENAME, STAT, STATUS,
-    Sftp, Stamp, code, stamp, status_error,
+use crate::packet::{
+    ATTRS, F_CREAT, F_EXCL, F_WRITE, HANDLE, NO_SUCH_FILE, OK, REMOVE, RENAME, STAT, STATUS, WRITE,
+    code, handle_of, refused, stamp, status_error,
 };
+use crate::subsystem::{Sftp, Stamp, write_joined};
 
 impl Sftp<'_, '_> {
-    /// The status the server answered the request `kind` with.
-    fn status_of(&mut self, kind: u8, body: &[u8], what: &str) -> Result<u32> {
-        self.send(kind, body)?;
-        let (reply, body) = self.recv()?;
-        if reply == STATUS {
-            code(&body)
-        } else {
-            Err(protocol_error(format!(
-                "a reply where a status for {what} was due"
-            )))
-        }
-    }
-
     /// Rename `from` to `to`: the status the server answered.
     ///
     /// # Errors
     /// Where the channel broke.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<u32> {
-        let mut rename = Vec::new();
-        rename
-            .u32_be(self.id())
-            .string(self.at(from).as_bytes())
-            .string(self.at(to).as_bytes());
-        self.status_of(RENAME, &rename, "the rename")
+        let directory = self.directory;
+        let out = self.requesting(RENAME);
+        write_joined(out, directory, from)?;
+        write_joined(out, directory, to)?;
+        code(&self.status("the rename")?)
     }
 
     /// Remove `name`: the status the server answered.
@@ -55,9 +42,9 @@ impl Sftp<'_, '_> {
     /// # Errors
     /// Where the channel broke.
     pub fn removed(&mut self, name: &str) -> Result<u32> {
-        let mut remove = Vec::new();
-        remove.u32_be(self.id()).string(self.at(name).as_bytes());
-        self.status_of(REMOVE, &remove, "the remove")
+        let directory = self.directory;
+        write_joined(self.requesting(REMOVE), directory, name)?;
+        code(&self.status("the remove")?)
     }
 
     /// The stamp of `name`; `None` where there is no such file.
@@ -65,9 +52,9 @@ impl Sftp<'_, '_> {
     /// # Errors
     /// Where the channel broke or the server refused for another reason.
     pub fn stat(&mut self, name: &str) -> Result<Option<Stamp>> {
-        let mut stat = Vec::new();
-        stat.u32_be(self.id()).string(self.at(name).as_bytes());
-        self.send(STAT, &stat)?;
+        let directory = self.directory;
+        write_joined(self.requesting(STAT), directory, name)?;
+        self.send()?;
         let (kind, body) = self.recv()?;
         match kind {
             ATTRS => {
@@ -87,12 +74,8 @@ impl Sftp<'_, '_> {
     /// # Errors
     /// Where the channel broke, or the write or close was refused.
     pub fn create_exclusive(&mut self, name: &str, bytes: &[u8]) -> Result<bool> {
-        let mut open = Vec::new();
-        open.u32_be(self.id())
-            .string(self.at(name).as_bytes())
-            .u32_be(F_WRITE | F_CREAT | F_EXCL)
-            .u32_be(0);
-        self.send(OPEN, &open)?;
+        self.opening(name, F_WRITE | F_CREAT | F_EXCL)?;
+        self.send()?;
         let (kind, body) = self.recv()?;
         if kind == STATUS {
             return Ok(false);
@@ -100,17 +83,12 @@ impl Sftp<'_, '_> {
         if kind != HANDLE {
             return Err(protocol_error("a reply where a handle was due"));
         }
-        let mut reader = Cursor::new(&body);
-        let _id = reader.u32_be()?;
-        let handle = String::from_utf8(reader.string()?.to_vec())
-            .map_err(|_| protocol_error("a handle that is not UTF-8"))?;
-        let mut write = Vec::new();
-        write
-            .u32_be(self.id())
+        let handle = handle_of(&body)?;
+        self.requesting(WRITE)
             .string(handle.as_bytes())
             .u64_be(0)
             .string(bytes);
-        self.request(crate::subsystem::WRITE, &write, "the write")?;
+        self.request("the write")?;
         self.close(&handle)?;
         Ok(true)
     }
@@ -133,6 +111,7 @@ impl Sftp<'_, '_> {
 }
 
 /// The directory one open channel reaches.
+#[derive(Debug)]
 pub struct SftpSite<'s, 'a, 'c>(RefCell<&'s mut Sftp<'a, 'c>>);
 
 impl<'s, 'a, 'c> SftpSite<'s, 'a, 'c> {
@@ -202,9 +181,7 @@ impl ClaimSite for SftpSite<'_, '_, '_> {
     fn delete(&self, name: &str) -> Result<()> {
         match self.0.borrow_mut().removed(name)? {
             OK | NO_SUCH_FILE => Ok(()),
-            status => Err(protocol_error(format!(
-                "the server refused the remove of {name} with SFTP status {status}"
-            ))),
+            status => Err(refused(&format!("the remove of {name}"), status)),
         }
     }
 }
@@ -264,6 +241,11 @@ mod tests {
         let receivers = [receiver(far.address(), 0), receiver(far.address(), 1)];
         let shared = &shared;
         let took: Vec<Vec<Vec<u8>>> = std::thread::scope(|scope| {
+            #[expect(
+                clippy::needless_collect,
+                reason = "both receivers start before the first is joined, or they would take \
+                          the directory one after the other"
+            )]
             let racing: Vec<_> = receivers
                 .iter()
                 .map(|near| {
@@ -287,9 +269,14 @@ mod tests {
         let once: BTreeSet<&Vec<u8>> = all.iter().copied().collect();
         assert_eq!(all.len(), FILES, "every file taken, none twice");
         assert_eq!(once.len(), FILES);
+        far.stop().expect("stopped");
     }
 
     #[test]
+    #[expect(
+        clippy::mem_forget,
+        reason = "a node that dies runs no destructor: its claim is left unacknowledged"
+    )]
     fn a_starting_node_returns_the_claims_its_name_left_on_the_server() {
         let (far, shared) = server();
         let first = receiver(far.address(), 0);
@@ -317,5 +304,6 @@ mod tests {
             .expect("read");
         assert_eq!(taken.bytes, b"ISA");
         assert!(names(&shared).is_empty(), "accepted, removed");
+        far.stop().expect("stopped");
     }
 }

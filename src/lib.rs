@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// SFTP packets from the far end are wire input: arithmetic and indexing on
+// them are checked.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as files over SFTP. One file is one Stream, the peer
 //! that put it kept beside it.
@@ -83,6 +89,8 @@ mod fixture;
 #[cfg(feature = "default")]
 mod loopback;
 #[cfg(feature = "default")]
+mod packet;
+#[cfg(feature = "default")]
 pub mod placing;
 #[cfg(feature = "default")]
 pub mod server;
@@ -91,6 +99,8 @@ pub mod site;
 #[cfg(feature = "default")]
 pub mod subsystem;
 
+#[cfg(feature = "default")]
+use std::fmt;
 #[cfg(feature = "default")]
 use std::sync::Arc;
 #[cfg(feature = "default")]
@@ -109,7 +119,7 @@ pub use site::SftpSite;
 #[cfg(feature = "default")]
 pub use subsystem::Stamp;
 #[cfg(feature = "default")]
-use subsystem::joined;
+use subsystem::pieces;
 #[cfg(feature = "default")]
 use transport::claim::{Claimant, Claiming, Held, Site, Sited};
 #[cfg(feature = "default")]
@@ -157,11 +167,29 @@ pub struct SftpTransport {
     claiming: Claiming<Stamp>,
 }
 
+/// Everything but the password's value: only whether it has one.
+#[cfg(feature = "default")]
+impl fmt::Debug for SftpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SftpTransport")
+            .field("endpoint", &self.endpoint)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "(set)"))
+            .field("presenting", &self.presenting)
+            .field("naming", &self.naming)
+            .field("timeout", &self.timeout)
+            .field("pins", &self.pins)
+            .field("clients", &self.clients)
+            .field("claiming", &self.claiming)
+            .finish()
+    }
+}
+
 #[cfg(feature = "default")]
 impl SftpTransport {
     /// Speak to the server at `endpoint` — `sftp://host:port/dir` or
     /// `host:port` — as no one, presenting nothing, until
-    /// [`Self::as_user`], [`Self::with_password`] or the identity it is
+    /// [`Self::logging_in_as`], [`Self::with_password`] or the identity it is
     /// handed ([`Configured::presenting`]).
     #[must_use]
     pub fn new(endpoint: impl Into<String>) -> Self {
@@ -187,7 +215,7 @@ impl SftpTransport {
 
     /// Authenticate as this user.
     #[must_use]
-    pub fn as_user(mut self, user: impl Into<String>) -> Self {
+    pub fn logging_in_as(mut self, user: impl Into<String>) -> Self {
         self.user = user.into();
         self
     }
@@ -206,7 +234,7 @@ impl SftpTransport {
     #[must_use]
     pub fn loopback() -> Self {
         Self::new("127.0.0.1:0")
-            .as_user("xmip")
+            .logging_in_as("xmip")
             .with_password(codec::hex::encode(&codec::random::array::<16>()))
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
@@ -214,8 +242,7 @@ impl SftpTransport {
     /// The authority `endpoint` names, or `endpoint` itself where it is bare.
     fn authority(&self) -> &str {
         Target::under(Self::SCHEMES, &self.endpoint)
-            .map(|named| (named.authority(), named.path()))
-            .map_or(self.endpoint.as_str(), |(authority, _)| authority)
+            .map_or(self.endpoint.as_str(), |named| named.authority())
     }
 
     /// The directory `endpoint` names, `in` of `sftp://host/in`, a path from
@@ -230,9 +257,10 @@ impl SftpTransport {
     /// is a name alone on this transport's server, its folder kept; the
     /// empty target, a Send Location's, names its server alone.
     fn resolve<'a>(&'a self, target: &'a str) -> (&'a str, &'a str) {
-        Target::under(Self::SCHEMES, target).map_or((self.authority(), target), |named| {
-            (named.authority(), named.path())
-        })
+        Target::under(Self::SCHEMES, target).map_or_else(
+            || (self.authority(), target),
+            |named| (named.authority(), named.path()),
+        )
     }
 
     /// Who it logs in as now, and what it authenticates with, read at this
@@ -318,7 +346,7 @@ impl Configured for SftpTransport {
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         let mut transport = Self::new(address);
         if let Some(user) = Target::under(Self::SCHEMES, address).and_then(|named| named.user()) {
-            transport = transport.as_user(user);
+            transport = transport.logging_in_as(user);
         }
         transport.naming = Naming::read(settings);
         Ok(transport)
@@ -378,7 +406,10 @@ impl Transport for SftpTransport {
     /// no peer: the key in play was Xmip's own.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
         let (authority, directory) = (self.authority(), self.directory());
-        let origin = |name: &str| format!("sftp://{authority}/{}", joined(directory, name));
+        let origin = |name: &str| {
+            let [directory, slash, name] = pieces(directory, name);
+            format!("sftp://{authority}/{directory}{slash}{name}")
+        };
         self.clients.exchange(
             authority,
             || self.connect(authority).map(Connection::new),
@@ -460,6 +491,7 @@ mod tests {
 
     use super::*;
     use ed25519_dalek::SigningKey;
+    use std::assert_matches;
     use transport::loopback::Loopback;
     use transport::socket;
     use xcore::lock::Locked;
@@ -530,14 +562,13 @@ mod tests {
             let (stream, _) =
                 socket::accept_tcp(&listener, Some(Duration::from_secs(5))).expect("accept");
             let files = subsystem::Files::new();
-            server::serve_channels(stream, &host, files, (PUTS, &crate::fixture::check()))
-                .expect("served")
+            server::serve_channels(stream, &host, files, (PUTS, &fixture::check())).expect("served")
         });
         let given = [given("name", "order-{message}.edi")];
-        let location = format!("sftp://{}@{address}", crate::fixture::USER);
+        let location = format!("sftp://{}@{address}", fixture::USER);
         let near = SftpTransport::open(&location, Applies::Send, &given)
             .expect("built")
-            .with_password(crate::fixture::SECRET.as_str())
+            .with_password(fixture::SECRET.as_str())
             .timing_out_after(Duration::from_secs(5));
         let own = SftpTransport::own_target(&location);
         let refused = near.send(own, b"held").expect_err("names nothing");
@@ -589,21 +620,24 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address").to_string();
         let host = SigningKey::from_bytes(&[0x5e; 32]);
-        let timing = (Some(Duration::from_secs(5)), crate::fixture::check());
-        let _far = serving(listener, host, Arc::clone(&shared), timing).expect("serving");
-        let near = crate::fixture::near(format!("sftp://{address}/in/"))
-            .timing_out_after(Duration::from_secs(5));
+        let timing = (Some(Duration::from_secs(5)), fixture::check());
+        let far = serving(listener, host, Arc::clone(&shared), timing).expect("serving");
+        let near =
+            fixture::near(format!("sftp://{address}/in/")).timing_out_after(Duration::from_secs(5));
 
-        let mut arrived = settled(&near);
-        assert_eq!(arrived.len(), 1, "the directory's own file alone");
-        assert_eq!(arrived[0].origin_uri, format!("sftp://{address}/in/a.edi"));
-        assert_eq!(arrived.remove(0).taken().expect("taken").bytes, b"a");
+        let arrived = settled(&near);
+        let Ok([only]) = <[Arrived; 1]>::try_from(arrived) else {
+            panic!("the directory's own file alone");
+        };
+        assert_eq!(only.origin_uri, format!("sftp://{address}/in/a.edi"));
+        assert_eq!(only.taken().expect("taken").bytes, b"a");
         near.send("b.edi", b"b").expect("sent");
         near.send(&format!("sftp://{address}/c.edi"), b"c")
             .expect("sent to its own server by address");
 
         let names: Vec<String> = shared.locked().files.keys().cloned().collect();
         assert_eq!(names, ["a.edi", "in/b.edi", "in/c.edi", "in/old/a.edi"]);
+        far.stop().expect("stopped");
     }
 
     #[test]
@@ -620,13 +654,13 @@ mod tests {
                     socket::accept_tcp(&listener, Some(Duration::from_secs(5))).expect("accept");
                 let files = subsystem::Files::new();
                 served.push(
-                    server::serve_channels(stream, &host, files, (most, &crate::fixture::check()))
+                    server::serve_channels(stream, &host, files, (most, &fixture::check()))
                         .expect("served"),
                 );
             }
             served
         });
-        let near = crate::fixture::near(address).timing_out_after(Duration::from_secs(5));
+        let near = fixture::near(address).timing_out_after(Duration::from_secs(5));
         for n in 0..SENDS {
             near.send(&format!("{n}.edi"), n.to_string().as_bytes())
                 .expect("put");
@@ -636,10 +670,13 @@ mod tests {
         assert_eq!(near.clients.opened(), 2);
         drop(near);
         let served = far_end.join().expect("far end");
+        let [first, second] = served.as_slice() else {
+            panic!("two connections served: {served:?}");
+        };
         // One key exchange and one authentication for every put.
-        assert_eq!(served[0].files.len(), SENDS);
+        assert_eq!(first.files.len(), SENDS);
         assert_eq!(
-            served[1].files.get("last.edi").expect("kept"),
+            second.files.get("last.edi").expect("kept"),
             b"after the close"
         );
     }
@@ -657,11 +694,11 @@ mod tests {
                     socket::accept_tcp(&listener, Some(Duration::from_secs(5))).expect("accept");
                 let mut files = subsystem::Files::new();
                 files.insert("1.edi".to_string(), b"harvested".to_vec());
-                server::serve_channels(stream, &host, files, (most, &crate::fixture::check()))
+                server::serve_channels(stream, &host, files, (most, &fixture::check()))
                     .expect("served");
             }
         });
-        let near = crate::fixture::near(address).timing_out_after(Duration::from_secs(5));
+        let near = fixture::near(address).timing_out_after(Duration::from_secs(5));
         let mut arrived = Vec::new();
         for _ in 0..RECEIVES {
             for one in near.receive().expect("harvested") {
@@ -669,8 +706,10 @@ mod tests {
             }
         }
         // One key exchange for every harvest: the file taken once.
-        assert_eq!(arrived.len(), 1);
-        assert_eq!(arrived[0].bytes, b"harvested");
+        let [harvested] = arrived.as_slice() else {
+            panic!("taken once: {arrived:?}");
+        };
+        assert_eq!(harvested.bytes, b"harvested");
         assert_eq!(settled(&near).len(), 1, "harvested again");
         assert_eq!(near.clients.opened(), 2);
         drop(near);
@@ -688,9 +727,9 @@ mod tests {
             let mut files = subsystem::Files::new();
             files.insert("a.edi".to_string(), b"first".to_vec());
             files.insert("b.edi".to_string(), transport::payload::patterned(100_000));
-            server::serve(stream, &host, files, &crate::fixture::check()).expect("served")
+            server::serve(stream, &host, files, &fixture::check()).expect("served")
         });
-        let near = crate::fixture::near(address).timing_out_after(Duration::from_secs(5));
+        let near = fixture::near(address).timing_out_after(Duration::from_secs(5));
         let mut first = settled(&near);
         assert_eq!(first.len(), 2);
         assert!(first.iter().all(Arrived::defers));
@@ -709,14 +748,11 @@ mod tests {
             .refused(transport::Refusal::Unacceptable)
             .expect("refused");
 
-        let again = settled(&near);
-        assert_eq!(again.len(), 1, "the failed file, not the refused one");
-        assert!(again[0].origin_uri.ends_with("/a.edi"));
-        let taken = again
-            .into_iter()
-            .map(|one| one.taken().expect("taken"))
-            .collect::<Vec<_>>();
-        assert_eq!(taken[0].bytes, b"first");
+        let Ok([again]) = <[Arrived; 1]>::try_from(settled(&near)) else {
+            panic!("the failed file, not the refused one");
+        };
+        assert!(again.origin_uri.ends_with("/a.edi"));
+        assert_eq!(again.taken().expect("taken").bytes, b"first");
         assert!(near.receive().expect("listed once more").is_empty());
 
         // Written again, the refused file is a new arrival.
@@ -757,7 +793,7 @@ mod tests {
         let (to_drop, to_out) = (Arc::clone(&dropped), Arc::clone(&out));
         let host = SigningKey::from_bytes(&[0x5e; 32]);
         let chosen = move |user: &str| Arc::clone(if user == "drop" { &to_drop } else { &to_out });
-        let secret = crate::fixture::SECRET.as_str();
+        let secret = fixture::SECRET.as_str();
         let (drop_user, out_user) = (
             net::login::only("drop", secret),
             net::login::only("out", secret),
@@ -765,10 +801,10 @@ mod tests {
         let check: net::login::Check =
             Arc::new(move |offered| drop_user(offered) || out_user(offered));
         let timeout = Some(Duration::from_secs(5));
-        let _far = serving_each(listener, host, chosen, (timeout, check)).expect("serving");
+        let far = serving_each(listener, host, chosen, (timeout, check)).expect("serving");
 
         let guessing = SftpTransport::new(address.clone())
-            .as_user("drop")
+            .logging_in_as("drop")
             .with_password("guessed")
             .timing_out_after(Duration::from_secs(5));
         let refused = guessing
@@ -776,10 +812,10 @@ mod tests {
             .expect_err("a password the check refuses");
         assert!(refused.message.contains("turned"), "{refused}");
         let nothing = SftpTransport::new(address.clone()).timing_out_after(Duration::from_secs(5));
-        assert!(nothing.receive().is_err(), "a near end presenting nothing");
+        assert_matches!(nothing.receive(), Err(_), "a near end presenting nothing");
 
         let receive = SftpTransport::new(address.clone())
-            .as_user("drop")
+            .logging_in_as("drop")
             .with_password(secret)
             .timing_out_after(Duration::from_secs(5));
         let mut arrived = settled(&receive);
@@ -790,21 +826,20 @@ mod tests {
         let named = context::MessageContext::new()
             .with_value(FILE_NAME, xcore::ScalarValue::Text("edi-x12-1".to_string()));
         let send = SftpTransport::new(address.clone())
-            .as_user("out")
+            .logging_in_as("out")
             .with_password(secret)
             .timing_out_after(Duration::from_secs(5));
         send.send_from(&address, transport::Outgoing::held(b"ISA").carrying(&named))
             .expect("put under its name");
-        let kept = out.locked();
         assert_eq!(
-            kept.files.get("edi-x12-1").map(Vec::as_slice),
+            out.locked().files.get("edi-x12-1").map(Vec::as_slice),
             Some(&b"ISA"[..])
         );
-        let left = dropped.locked();
         assert!(
-            left.files.is_empty(),
+            dropped.locked().files.is_empty(),
             "taken from the drop user's directory alone"
         );
+        far.stop().expect("stopped");
     }
 
     #[test]
@@ -841,7 +876,7 @@ mod tests {
     fn the_loopbacks_password_is_drawn_for_each_pair() {
         let (one, other) = (SftpTransport::loopback(), SftpTransport::loopback());
 
-        assert!(one.password.is_some());
+        assert_matches!(one.password, Some(_));
         assert_ne!(one.password, other.password);
     }
 
@@ -854,16 +889,21 @@ mod tests {
             for _ in 0..2 {
                 let (stream, _) =
                     socket::accept_tcp(&listener, Some(Duration::from_secs(5))).expect("accept");
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the second client hangs up at the host key it was not pinned to, \
+                              which ends its session in an error by design"
+                )]
                 let _ = server::serve_channels(
                     stream,
                     &host,
                     subsystem::Files::new(),
-                    (1, &crate::fixture::check()),
+                    (1, &fixture::check()),
                 );
             }
         });
         let pins = Arc::new(Pinned::in_memory());
-        let near = crate::fixture::near(address.clone())
+        let near = fixture::near(address.clone())
             .timing_out_after(Duration::from_secs(5))
             .pinned_by(&pins);
         near.send("first.edi", b"pinned")
@@ -873,7 +913,7 @@ mod tests {
         elsewhere
             .hold(&format!("sftp://{address}"), "SHA256:another")
             .expect("pinned before");
-        let held = crate::fixture::near(address)
+        let held = fixture::near(address)
             .timing_out_after(Duration::from_secs(5))
             .pinned_by(&elsewhere);
         let refused = held

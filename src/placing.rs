@@ -21,14 +21,14 @@
 //! Location of the node over that directory removes it as the node starts
 //! again (`transport::claim::Claimant::recover`).
 
-use codec::writer::ByteWriter;
 use ssh::SshWrite;
 use transport::Outgoing;
 use transport::claim::{Claimant, Placing};
-use transport::error::{Result, protocol_error};
+use transport::error::Result;
 
 use crate::client::Client;
-use crate::subsystem::{EXTENDED, NO_SUCH_FILE, OK, Sftp};
+use crate::packet::{EXTENDED, NO_SUCH_FILE, OK, refused};
+use crate::subsystem::{Sftp, write_joined};
 
 /// OpenSSH's rename that replaces a file lying under the new name at once,
 /// as `rename(2)` does, where version 3's `RENAME` refuses it: offered in
@@ -46,13 +46,11 @@ impl Sftp<'_, '_> {
     /// Where the server refused the rename, or the removal of the target.
     pub fn replace(&mut self, written: &str, target: &str) -> Result<()> {
         if self.posix_rename {
-            let mut rename = Vec::new();
-            rename
-                .u32_be(self.id())
-                .string(POSIX_RENAME.as_bytes())
-                .string(self.at(written).as_bytes())
-                .string(self.at(target).as_bytes());
-            return self.request(EXTENDED, &rename, "the rename over the target");
+            let directory = self.directory;
+            let out = self.requesting(EXTENDED).string(POSIX_RENAME.as_bytes());
+            write_joined(out, directory, written)?;
+            write_joined(out, directory, target)?;
+            return self.request("the rename over the target");
         }
         let status = self.rename(written, target)?;
         if status == OK {
@@ -70,13 +68,6 @@ impl Sftp<'_, '_> {
             status => Err(refused("the rename", status)),
         }
     }
-}
-
-/// The server's refusal of a step of the send.
-fn refused(what: &str, status: u32) -> transport::TransportError {
-    protocol_error(format!(
-        "the server refused {what} with SFTP status {status}"
-    ))
 }
 
 /// A send's file at the far end: the session it is written over, and the
@@ -98,6 +89,12 @@ impl Placing for Beside<'_, '_, '_, '_, '_> {
     }
 
     fn discard(&mut self, written: &str) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a file the remove leaves stays under the mark no receive takes, and the \
+                      node's Receive Location over the directory removes it as the node starts \
+                      again"
+        )]
         let _ = self.sftp.removed(written);
     }
 }
@@ -126,6 +123,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -171,15 +169,16 @@ mod tests {
     fn a_sent_file_is_renamed_into_place_whole_over_either_rename() {
         for directory in [Directory::default(), Directory::default().bare()] {
             let heard = Arc::new(Mutex::new(Vec::new()));
-            let (_far, shared, location) = far(directory, &heard);
+            let (serving, shared, location) = far(directory, &heard);
             let near = crate::fixture::near(location).timing_out_after(Duration::from_secs(10));
-            assert!(near.holds_back().is_some());
+            assert_matches!(near.holds_back(), Some(_));
             near.send("order.edi", b"ISA old").expect("sent");
             near.send("order.edi", b"ISA new").expect("sent over it");
             let (names, bytes) = lying(&shared);
             assert_eq!(names, ["in/order.edi"]);
             assert_eq!(bytes, b"ISA new");
             assert_eq!(*heard.locked(), ["in/order.edi", "in/order.edi"]);
+            serving.stop().expect("stopped");
         }
     }
 
@@ -188,7 +187,7 @@ mod tests {
     #[test]
     fn a_send_that_fails_leaves_the_target_and_nothing_beside_it() {
         let heard = Arc::new(Mutex::new(Vec::new()));
-        let (_far, shared, location) = far(Directory::default(), &heard);
+        let (serving, shared, location) = far(Directory::default(), &heard);
         let near = crate::fixture::near(location).timing_out_after(Duration::from_secs(10));
         near.send("order.edi", b"ISA").expect("sent");
         let short = Outgoing::new(100_000, || Ok(Box::new(&b"ISA*00*"[..])));
@@ -197,5 +196,6 @@ mod tests {
         assert_eq!(names, ["in/order.edi"], "the written file removed");
         assert_eq!(bytes, b"ISA");
         assert_eq!(heard.locked().len(), 1, "told of the first send alone");
+        serving.stop().expect("stopped");
     }
 }

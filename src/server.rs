@@ -31,6 +31,7 @@ use crate::directory;
 use crate::subsystem::{self, Files};
 
 /// What one served connection left behind: the files, and who the peer was.
+#[derive(Debug)]
 pub struct Served {
     /// The directory as it stands after the exchange.
     pub files: Files,
@@ -124,7 +125,8 @@ fn serve_chosen<D: Deref<Target = Mutex<directory::Directory>>>(
 /// Serve every client `listener` accepts at once over `shared`, signing as
 /// `host`, each read given up after `timeout`: one server several
 /// receiving nodes race at (ADR-0024, amendment 2026-10-13), a login
-/// admitted where `check` admits it. Dropped, it stops accepting.
+/// admitted where `check` admits it. Dropped, it stops accepting;
+/// stopped (`Concurrent::stop`), it has once the call returns.
 ///
 /// # Errors
 /// Where the listener's address could not be read.
@@ -136,6 +138,11 @@ pub fn serving(
 ) -> Result<Concurrent> {
     Concurrent::start(listener, "sftp-session", move |stream| {
         if transport::socket::settle(&stream, timeout).is_ok() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a session that fails ends its own client's connection, which that \
+                          client is told by, and the others are served on"
+            )]
             let _ = serve_directory(stream, &host, &shared, (usize::MAX, &check));
         }
     })
@@ -148,8 +155,8 @@ pub fn serving(
 /// System Tests' receiving far ends, each Send Port a user of its own
 /// (ADR-0028, amendments 2026-11-22 and 2026-11-25). A password or a key is admitted
 /// where `check` admits it for the user it names, so no directory is
-/// chosen by a name nothing checked.
-/// Dropped, it stops accepting.
+/// chosen by a name nothing checked. Dropped, it stops accepting; stopped
+/// (`Concurrent::stop`), it has once the call returns.
 ///
 /// # Errors
 /// Where the listener's address could not be read.
@@ -161,6 +168,11 @@ pub fn serving_each(
 ) -> Result<Concurrent> {
     Concurrent::start(listener, "sftp-session", move |stream| {
         if transport::socket::settle(&stream, timeout).is_ok() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a session that fails ends its own client's connection, which that \
+                          client is told by, and the others are served on"
+            )]
             let _ = serve_chosen(stream, &host, &of, (usize::MAX, &check));
         }
     })
@@ -260,10 +272,12 @@ mod tests {
         // Hung up, so the far end stops waiting for another channel.
         drop(near);
         let served = far.join().expect("thread").expect("served");
-        assert_eq!(taken.len(), 2);
-        assert_eq!(taken[0].origin_uri, format!("sftp://{address}/a.edi"));
-        assert_eq!(taken[0].bytes, b"first");
-        assert_eq!(taken[1].bytes, b"second");
+        let [first, second] = taken.as_slice() else {
+            panic!("two taken: {taken:?}");
+        };
+        assert_eq!(first.origin_uri, format!("sftp://{address}/a.edi"));
+        assert_eq!(first.bytes, b"first");
+        assert_eq!(second.bytes, b"second");
         assert!(served.files.is_empty(), "harvested files are removed");
         assert!(served.who.fingerprint.is_none(), "a password keeps no key");
     }
@@ -335,7 +349,7 @@ mod tests {
     }
 
     /// A far end admitting what `check` admits, once, and who it served.
-    fn far_end(check: net::login::Check) -> (String, std::thread::JoinHandle<Result<Served>>) {
+    fn far_end(check: Check) -> (String, std::thread::JoinHandle<Result<Served>>) {
         let host = kex::fresh_ed25519();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("addr").to_string();
@@ -386,7 +400,7 @@ mod tests {
             );
             let (address, far) = far_end(check);
             let near = crate::SftpTransport::new(address)
-                .as_user("party")
+                .logging_in_as("party")
                 .timing_out_after(secs(5))
                 .presenting(crate::fixture::own(set))
                 .expect("kept");
@@ -411,11 +425,11 @@ mod tests {
         let kept = std::sync::Arc::new(Kept::default());
         let pem = auth.written();
         kept.set("party-x.sftp", xcore::SecretKind::Key, &pem);
+        let [form] = crate::fixture::Keyed.forms() else {
+            panic!("the key's form alone");
+        };
         let keyed = |secret: &str| {
-            let by: transport::presenting::By = (
-                std::sync::Arc::new(crate::fixture::Keyed),
-                crate::fixture::Keyed.forms()[0],
-            );
+            let by: transport::presenting::By = (std::sync::Arc::new(crate::fixture::Keyed), *form);
             let held = Presented::new("party-x-user", kept.secured(secret), vec![by]);
             Presenting::party("party-x", vec![held]).expect("an identity")
         };
@@ -423,7 +437,7 @@ mod tests {
         assert!(!format!("{party:?}").contains(&pem), "{party:?}");
         let (address, far) = far_end(crate::fixture::keyed("party-x-user", &auth));
         let near = crate::SftpTransport::new(address)
-            .as_user("orders")
+            .logging_in_as("orders")
             .timing_out_after(secs(5))
             .presenting(party)
             .expect("kept");

@@ -16,14 +16,14 @@
 //! (`transport::together`). A send that finds the connection lent to a
 //! harvest fails, and the pool opens it one of its own.
 
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvError, SendError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use xcore::lock::Locked;
 
 use context::property::FILE_NAME;
 use transport::body::chunked;
 use transport::claim::{Claiming, Taken};
-use transport::error::{Result, TransportError, protocol_error};
+use transport::error::{Result, TransportError, classify, protocol_error};
 use transport::pool::Pooled;
 use transport::together::together;
 use transport::{Acknowledgement, Arrived, Verdict};
@@ -33,6 +33,7 @@ use crate::site::SftpSite;
 use crate::subsystem::{Sftp, Stamp};
 
 /// Where the client is.
+#[derive(Debug)]
 enum Line {
     Here(Client),
     /// Lent to the harvest of a receive whose arrivals await their verdict.
@@ -43,7 +44,7 @@ enum Line {
 
 /// A connected, authenticated client, kept by the pool and lent to one
 /// receive's harvest at a time.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Connection(Arc<Mutex<Line>>);
 
 /// What an arrival asks of its harvest.
@@ -124,10 +125,10 @@ impl Connection {
                 let over = (&*line, directory.as_str());
                 harvesting(client, over, most, &claims, &listed, &requests);
             })
-            .map_err(|e| transport::error::classify("starting a harvest", &e))?;
+            .map_err(|e| classify("starting a harvest", &e))?;
         let taken = taken
             .recv()
-            .map_err(|_| protocol_error("the harvest ended before it listed"))??;
+            .map_err(|RecvError| protocol_error("the harvest ended before it listed"))??;
         if taken.is_empty() {
             return Ok(Vec::new());
         }
@@ -139,11 +140,20 @@ impl Connection {
         // so the receive after finds it (`transport::together`).
         let acknowledgements = together(
             taken.len(),
-            move |at, verdict| told(&telling, &claimed[at], Some(verdict)),
+            move |at, verdict| match claimed.get(at) {
+                Some(claimed) => told(&telling, claimed, Some(verdict)),
+                None => Err(protocol_error("a verdict on no file this receive claimed")),
+            },
             move |verdicts| {
-                for (at, verdict) in verdicts.iter().enumerate() {
+                for (verdict, claimed) in verdicts.iter().zip(letting_go.iter()) {
                     if verdict.is_none() {
-                        let _ = told(&finishing, &letting_go[at], None);
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a return the far end refuses is held by the claim and \
+                                      tried again; one a broken harvest never made lies \
+                                      claimed until its node starts again"
+                        )]
+                        let _ = told(&finishing, claimed, None);
                     }
                 }
                 finish(&finishing);
@@ -194,7 +204,7 @@ fn harvesting(
             return Ok(Ended::Empty);
         }
         // The receive is waiting for it; nothing else can fail this send.
-        let _ = listed.send(Ok(taken));
+        reply(listed, Ok(taken));
         answering(sftp, claiming, requests).map(Ended::Answered)
     });
     let mut kept = line.locked();
@@ -203,12 +213,8 @@ fn harvesting(
             *kept = Line::Here(client);
             drop(kept);
             match ended {
-                Ended::Empty => {
-                    let _ = listed.send(Ok(Vec::new()));
-                }
-                Ended::Answered(Some(finished)) => {
-                    let _ = finished.send(());
-                }
+                Ended::Empty => reply(listed, Ok(Vec::new())),
+                Ended::Answered(Some(finished)) => reply(&finished, ()),
                 Ended::Answered(None) => {}
             }
         }
@@ -216,9 +222,19 @@ fn harvesting(
             *kept = Line::Broken;
             drop(kept);
             // Where the names went out already, nobody waits for this.
-            let _ = listed.send(Err(error));
+            reply(listed, Err(error));
         }
     }
+}
+
+/// `answer` sent to whoever asked through `asker`.
+fn reply<T>(asker: &SyncSender<T>, answer: T) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a send fails only where the asker let its end go, and then nobody waits for \
+                  the answer"
+    )]
+    let _ = asker.send(answer);
 }
 
 /// Answer what the arrivals ask, one at a time, until the last is let go:
@@ -233,7 +249,7 @@ fn answering(
             Request::Read(name, chunks) => reading(sftp, &name, &chunks)?,
             Request::Told(claimed, verdict, done) => {
                 let site = SftpSite::new(sftp);
-                let _ = done.send(claiming.told(&site, &claimed, verdict));
+                reply(&done, claiming.told(&site, &claimed, verdict));
             }
             Request::Finish(finished) => return Ok(Some(finished)),
         }
@@ -252,7 +268,7 @@ fn reading(
     let handle = match sftp.open_for_reading(name) {
         Ok(handle) => handle,
         Err(error) => {
-            let _ = chunks.send(Err(error));
+            reply(chunks, Err(error));
             return Ok(());
         }
     };
@@ -260,7 +276,13 @@ fn reading(
     let ended = loop {
         match sftp.read_at(&handle, offset) {
             Ok(Some(chunk)) => {
-                offset += chunk.len() as u64;
+                let past = u64::try_from(chunk.len())
+                    .ok()
+                    .and_then(|read| offset.checked_add(read));
+                let Some(past) = past else {
+                    break Some(Err(protocol_error("a file longer than SFTP's 2^64 bytes")));
+                };
+                offset = past;
                 if chunks.send(Ok(Some(chunk))).is_err() {
                     break None;
                 }
@@ -271,7 +293,7 @@ fn reading(
     };
     sftp.close(&handle)?;
     if let Some(ended) = ended {
-        let _ = chunks.send(ended);
+        reply(chunks, ended);
     }
     Ok(())
 }
@@ -281,17 +303,22 @@ fn told(asking: &Sender<Request>, claimed: &str, verdict: Option<Verdict>) -> Re
     let (done, answer) = sync_channel(1);
     asking
         .send(Request::Told(claimed.to_string(), verdict, done))
-        .map_err(|_| protocol_error("the receive's channel closed before the verdict"))?;
+        .map_err(|SendError(_)| {
+            protocol_error("the receive's channel closed before the verdict")
+        })?;
     answer
         .recv()
-        .map_err(|_| protocol_error("the receive's channel closed during the verdict"))?
+        .map_err(|RecvError| protocol_error("the receive's channel closed during the verdict"))?
 }
 
 /// End the harvest, and wait until the client is back.
 fn finish(asking: &Sender<Request>) {
     let (done, finished) = sync_channel(1);
     if asking.send(Request::Finish(done)).is_ok() {
-        // An error is a harvest already ended: nothing to wait for.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "an error is a harvest already ended: nothing to wait for"
+        )]
         let _ = finished.recv();
     }
 }
@@ -326,14 +353,16 @@ impl Fetch {
         let chunks = if let Some(chunks) = &self.chunks {
             chunks
         } else {
+            // The name goes with the one request that reads it: a send that
+            // fails found the harvest gone, and every later one would too.
             let (chunks, receiving) = sync_channel(1);
             self.asking
-                .send(Request::Read(self.name.clone(), chunks))
-                .map_err(|_| protocol_error("the receive's channel closed"))?;
+                .send(Request::Read(std::mem::take(&mut self.name), chunks))
+                .map_err(|SendError(_)| protocol_error("the receive's channel closed"))?;
             self.chunks.insert(receiving)
         };
         chunks
             .recv()
-            .map_err(|_| protocol_error("the receive's channel closed mid-read"))?
+            .map_err(|RecvError| protocol_error("the receive's channel closed mid-read"))?
     }
 }
