@@ -46,7 +46,7 @@ impl Loopback for SftpTransport {
             .password
             .as_ref()
             .map_or_else(login::nobody, |password| {
-                login::only(self.user.clone(), password.clone())
+                login::only(self.user.clone(), password.as_str())
             });
         Ok(Box::new(Listening::new(
             move |listener: &TcpListener| {

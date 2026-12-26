@@ -131,7 +131,7 @@ use transport::loopback::LOOPBACK_TIMEOUT;
 #[cfg(feature = "default")]
 use transport::{
     Arrived, Channel, Configured, Directions, Form, Frame, NodeStart, Pinned, Pool, Presenting,
-    ResourceClaim, Transport,
+    ResourceClaim, Transport, Zeroizing,
 };
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
@@ -144,7 +144,7 @@ pub struct SftpTransport {
     user: String,
     /// The password a test or a tool built it to present; nothing where it
     /// was given none, which a server that checks who logs in turns down.
-    password: Option<String>,
+    password: Option<Zeroizing<String>>,
     /// The identity it is handed, read as it connects: a key or a
     /// password, presented in place of `password` by its mechanism's
     /// presenter — the Location's own secret, a Party's (ADR-0019,
@@ -223,7 +223,7 @@ impl SftpTransport {
     /// Authenticate with this password.
     #[must_use]
     pub fn with_password(mut self, password: impl Into<String>) -> Self {
-        self.password = Some(password.into());
+        self.password = Some(Zeroizing::new(password.into()));
         self
     }
 
@@ -294,7 +294,11 @@ impl SftpTransport {
         let credential = if form.frame == Frame::Ssh {
             Credential::Key(presentation)
         } else {
-            Credential::Password(presented.said_text_by(form, presentation, "sftp")?)
+            Credential::Password(Zeroizing::new(presented.said_text_by(
+                form,
+                presentation,
+                "sftp",
+            )?))
         };
         Ok((presented.user(&self.user).to_string(), Some(credential)))
     }

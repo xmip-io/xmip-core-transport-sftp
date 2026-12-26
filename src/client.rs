@@ -10,7 +10,7 @@ use std::time::Duration;
 use net::NetError;
 use transport::error::Result;
 use transport::pool::{Pooled, alive};
-use transport::{Exchange, Pinned, Step, socket};
+use transport::{Exchange, Pinned, Step, Zeroizing, socket};
 
 use ssh::channel::Channel;
 use ssh::kex;
@@ -23,7 +23,7 @@ use crate::subsystem::{self, Sftp};
 /// How Xmip proves who it is to the far end.
 pub enum Credential {
     /// A password, presented in the clear over the encrypted channel.
-    Password(String),
+    Password(Zeroizing<String>),
     /// A key, presented by its mechanism's presentation, ssh-key's
     /// (`authenticate::present`; ADR-0068): it offers its algorithm and
     /// public key, then signs the signed data this end lays out for them
