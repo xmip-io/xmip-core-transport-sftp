@@ -61,6 +61,9 @@ pub struct Sftp<'a, 'conn> {
     /// The directory every name is in, a path from where the login lands;
     /// empty where the Location's address names none.
     pub(crate) directory: &'a str,
+    /// The names the last listing gave that are not UTF-8, as far as each
+    /// reads ([`crate::packet::entries`]).
+    pub(crate) passed_over: Vec<String>,
     /// Whether the server offered [`crate::placing::POSIX_RENAME`].
     pub(crate) posix_rename: bool,
     /// The request being written, kept between requests: its length's room,
@@ -90,6 +93,7 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
             channel,
             next_id: 1,
             directory,
+            passed_over: Vec::new(),
             posix_rename: false,
             out: Vec::new(),
         };
@@ -178,8 +182,8 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
         }
     }
 
-    /// The files in the directory, each with its stamp, `.` and `..` left
-    /// out.
+    /// The files in the directory, each with its stamp, its folders left
+    /// out, `.` and `..` where the server says no kind.
     ///
     /// # Errors
     /// Where the directory could not be opened or listed.
@@ -191,13 +195,14 @@ impl<'a, 'conn> Sftp<'a, 'conn> {
         self.requesting(OPENDIR).string(here.as_bytes());
         self.send()?;
         let handle = self.expect_handle()?;
+        self.passed_over.clear();
         let mut names = Vec::new();
         loop {
             self.requesting(READDIR).string(handle.as_bytes());
             self.send()?;
             let (kind, body) = self.recv()?;
             match kind {
-                NAME => names.extend(entries(&body)?),
+                NAME => names.extend(entries(&body, &mut self.passed_over)?),
                 STATUS if code(&body)? == EOF => break,
                 STATUS => return Err(status_error(&body, "the listing")),
                 _ => return Err(protocol_error("a reply that was neither names nor status")),

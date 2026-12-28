@@ -20,7 +20,7 @@ use transport::error::{Result, protocol_error};
 
 use crate::packet::{
     ATTRS, F_CREAT, F_EXCL, F_WRITE, HANDLE, NO_SUCH_FILE, OK, REMOVE, RENAME, STAT, STATUS, WRITE,
-    code, handle_of, refused, stamp, status_error,
+    attributes, code, handle_of, refused, status_error,
 };
 use crate::subsystem::{Sftp, Stamp, write_joined};
 
@@ -47,7 +47,8 @@ impl Sftp<'_, '_> {
         code(&self.status("the remove")?)
     }
 
-    /// The stamp of `name`; `None` where there is no such file.
+    /// The stamp of `name`; `None` where there is no such file, or it is a
+    /// folder.
     ///
     /// # Errors
     /// Where the channel broke or the server refused for another reason.
@@ -60,7 +61,8 @@ impl Sftp<'_, '_> {
             ATTRS => {
                 let mut reader = Cursor::new(&body);
                 let _id = reader.u32_be()?;
-                stamp(&mut reader)
+                let (stamp, folder) = attributes(&mut reader)?;
+                Ok(stamp.filter(|_| !folder))
             }
             STATUS if code(&body)? == NO_SUCH_FILE => Ok(None),
             STATUS => Err(status_error(&body, "the stat")),
@@ -125,6 +127,10 @@ impl ClaimSite for SftpSite<'_, '_, '_> {
 
     fn listed(&self) -> Result<Vec<Listed<Stamp>>> {
         self.0.borrow_mut().list()
+    }
+
+    fn passed_over(&self) -> Vec<String> {
+        self.0.borrow().passed_over.clone()
     }
 
     fn turns(&self) -> Result<Vec<String>> {
@@ -269,6 +275,25 @@ mod tests {
         let once: BTreeSet<&Vec<u8>> = all.iter().copied().collect();
         assert_eq!(all.len(), FILES, "every file taken, none twice");
         assert_eq!(once.len(), FILES);
+        far.stop().expect("stopped");
+    }
+
+    #[test]
+    fn a_folder_beside_the_files_is_never_taken_for_one() {
+        let (far, shared) = server();
+        for name in ["a.edi", "old/c.edi"] {
+            let held = (name.to_string(), b"ISA".to_vec());
+            shared.locked().files.extend([held]);
+        }
+        let near = receiver(far.address(), 2);
+        assert_eq!(near.receive().expect("found").len(), 0);
+        let taken = near.receive().expect("claimed").remove(0).taken();
+        assert!(taken.expect("read").origin_uri.ends_with("/a.edi"));
+        for _ in 0..2 {
+            assert_eq!(near.receive().expect("listed").len(), 0, "the folder");
+        }
+        assert_eq!(names(&shared), ["old/c.edi"]);
+        assert!(near.turned_away().is_empty());
         far.stop().expect("stopped");
     }
 

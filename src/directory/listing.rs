@@ -1,9 +1,9 @@
 //! The far end's listing: `OPENDIR` hands out a handle on a folder, and
-//! `READDIR` lists the files directly in it once, each by its name there
-//! with its length and modification time, then says end of directory
+//! `READDIR` lists the files and folders directly in it once, each by its name
+//! there, a file with its length and modification time, a folder as one, then says end of directory
 //! (draft-ietf-secsh-filexfer-02, section 6.7).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
@@ -11,7 +11,9 @@ use ssh::{SshRead, SshWrite};
 use transport::error::{Result, protocol_error};
 
 use super::{Directory, Handle, handed, handle_reply, status};
-use crate::packet::{ATTR_ACMODTIME, ATTR_SIZE, EOF, FAILURE, NAME, frame};
+use crate::packet::{
+    ATTR_ACMODTIME, ATTR_PERMISSIONS, ATTR_SIZE, EOF, FAILURE, FOLDER, NAME, frame,
+};
 
 /// `OPENDIR`: a handle on the folder named — `in/`, or empty for where the
 /// login lands — its entries not yet listed.
@@ -54,7 +56,8 @@ pub(super) fn on_readdir(
 }
 
 /// Every file directly in the folder whose names start `folder`, each by
-/// its name there, with its length and its modification time.
+/// its name there, with its length and its modification time, and every
+/// folder there that holds one, its permissions saying it is a folder.
 fn name_reply(id: u32, directory: &Directory, folder: &str) -> Result<Vec<u8>> {
     let listed: Vec<(&String, &str, &Vec<u8>)> = directory
         .files
@@ -64,7 +67,12 @@ fn name_reply(id: u32, directory: &Directory, folder: &str) -> Result<Vec<u8>> {
             (!name.contains('/')).then_some((path, name, bytes))
         })
         .collect();
-    let count = u32::try_from(listed.len())
+    let folders: BTreeSet<&str> = directory
+        .files
+        .keys()
+        .filter_map(|path| Some(path.strip_prefix(folder)?.split_once('/')?.0))
+        .collect();
+    let count = u32::try_from(listed.len().saturating_add(folders.len()))
         .map_err(|e| protocol_error(format!("more names than SFTP's count holds: {e}")))?;
     let mut body = Vec::new();
     body.u32_be(id).u32_be(count);
@@ -76,6 +84,12 @@ fn name_reply(id: u32, directory: &Directory, folder: &str) -> Result<Vec<u8>> {
             .u64_be(bytes.len() as u64)
             .u32_be(modified)
             .u32_be(modified);
+    }
+    for name in folders {
+        body.string(name.as_bytes())
+            .string(name.as_bytes())
+            .u32_be(ATTR_PERMISSIONS)
+            .u32_be(FOLDER);
     }
     frame(NAME, &body)
 }

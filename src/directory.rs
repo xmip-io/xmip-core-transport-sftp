@@ -431,7 +431,7 @@ mod tests {
         let first = answer(READDIR, &readdir, &mut files, &mut handles, &mut 1).expect("dir");
         let (kind, body) = unframed(&first);
         assert_eq!(kind, NAME);
-        let listed = entries(body).expect("names");
+        let listed = entries(body, &mut Vec::new()).expect("names");
         let stamped = |name: &str, length| {
             let modified = 0;
             (name.to_string(), Some(Stamp { length, modified }))
@@ -500,7 +500,7 @@ mod tests {
             let handle = handle_of(unframed(&opened).1).expect("a handle");
             readdir.u32_be(2).string(handle.as_bytes());
             let names = answer(READDIR, &readdir, files, handles, &mut 0).expect("listed");
-            let names = entries(unframed(&names).1).expect("names");
+            let names = entries(unframed(&names).1, &mut Vec::new()).expect("names");
             names.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
         };
         assert_eq!(listed("in", &mut files, &mut handles), ["a.edi", "b.edi"]);

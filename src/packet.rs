@@ -46,9 +46,14 @@ pub(crate) const OP_UNSUPPORTED: u32 = 8;
 /// extensions.
 pub(crate) const ATTR_SIZE: u32 = 0x0000_0001;
 const ATTR_UIDGID: u32 = 0x0000_0002;
-const ATTR_PERMISSIONS: u32 = 0x0000_0004;
+pub(crate) const ATTR_PERMISSIONS: u32 = 0x0000_0004;
 pub(crate) const ATTR_ACMODTIME: u32 = 0x0000_0008;
 const ATTR_EXTENDED: u32 = 0x8000_0000;
+
+/// The file type in an entry's permissions, and the one of a folder, as
+/// POSIX writes them (`S_IFMT` and `S_IFDIR`).
+const KIND: u32 = 0o170_000;
+pub(crate) const FOLDER: u32 = 0o040_000;
 
 /// A framed SFTP packet: the length, the type, the body. Both ends frame
 /// the same way.
@@ -88,23 +93,40 @@ pub(crate) fn code(body: &[u8]) -> Result<u32> {
     Ok(reader.u32_be()?)
 }
 
-/// The names a NAME body carries, each with its stamp.
-pub(crate) fn entries(body: &[u8]) -> Result<Vec<Listed>> {
+/// The files a NAME body carries, each with its stamp. A folder, where the
+/// entry's permissions say it is one, is none; a name that is not UTF-8,
+/// which no request here can give back, goes to `passed_over` as far as it
+/// reads.
+///
+/// # Errors
+/// Where the body is cut short.
+pub(crate) fn entries(body: &[u8], passed_over: &mut Vec<String>) -> Result<Vec<Listed>> {
     let mut reader = Cursor::new(body);
     let _id = reader.u32_be()?;
     let count = reader.u32_be()?;
     let mut names = Vec::new();
     for _ in 0..count {
-        let name = utf8(reader.string()?)?;
+        let name = reader.string()?;
         let _longname = reader.string()?;
-        names.push((name, stamp(&mut reader)?));
+        let (stamp, folder) = attributes(&mut reader)?;
+        if folder {
+            continue;
+        }
+        match str::from_utf8(name) {
+            Ok(name) => names.push((name.to_owned(), stamp)),
+            Err(_) => passed_over.push(String::from_utf8_lossy(name).into_owned()),
+        }
     }
     Ok(names)
 }
 
-/// The stamp an entry's attributes give: its length and modification time
-/// where both are there, every other attribute read past.
-pub(crate) fn stamp(reader: &mut Cursor<'_>) -> Result<Option<Stamp>> {
+/// The stamp an entry's attributes give — its length and modification time
+/// where both are there — and whether its permissions say it is a folder;
+/// every other attribute read past.
+///
+/// # Errors
+/// Where the attributes are cut short.
+pub(crate) fn attributes(reader: &mut Cursor<'_>) -> Result<(Option<Stamp>, bool)> {
     let flags = reader.u32_be()?;
     let length = if flags & ATTR_SIZE == 0 {
         None
@@ -114,9 +136,7 @@ pub(crate) fn stamp(reader: &mut Cursor<'_>) -> Result<Option<Stamp>> {
     if flags & ATTR_UIDGID != 0 {
         let _owner = (reader.u32_be()?, reader.u32_be()?);
     }
-    if flags & ATTR_PERMISSIONS != 0 {
-        let _permissions = reader.u32_be()?;
-    }
+    let folder = flags & ATTR_PERMISSIONS != 0 && reader.u32_be()? & KIND == FOLDER;
     let modified = if flags & ATTR_ACMODTIME == 0 {
         None
     } else {
@@ -128,9 +148,10 @@ pub(crate) fn stamp(reader: &mut Cursor<'_>) -> Result<Option<Stamp>> {
             let _pair = (reader.string()?, reader.string()?);
         }
     }
-    Ok(length
+    let stamp = length
         .zip(modified)
-        .map(|(length, modified)| Stamp { length, modified }))
+        .map(|(length, modified)| Stamp { length, modified });
+    Ok((stamp, folder))
 }
 
 /// The server's refusal of `what`, by the STATUS body it answered.
@@ -211,13 +232,32 @@ mod tests {
             modified: 9,
         };
         assert_eq!(
-            entries(&name).expect("names"),
+            entries(&name, &mut Vec::new()).expect("names"),
             vec![
                 ("one".to_string(), None),
                 ("two".to_string(), Some(stamp)),
                 ("three".to_string(), None),
             ]
         );
+    }
+
+    #[test]
+    fn a_folder_is_no_file_and_a_name_that_is_no_text_is_passed_over() {
+        let mut body = Vec::new();
+        body.u32_be(1).u32_be(4);
+        for (name, mode) in [
+            (&b"old"[..], 0o040_755),
+            (b"\xe9.edi", 0o100_644),
+            (b"\xe9", 0o040_755),
+            (b"a.edi", 0o100_644),
+        ] {
+            body.string(name).string(b"");
+            body.u32_be(ATTR_PERMISSIONS).u32_be(mode);
+        }
+        let mut passed_over = Vec::new();
+        let listed = entries(&body, &mut passed_over).expect("listed");
+        assert_eq!(listed, [("a.edi".to_string(), None)]);
+        assert_eq!(passed_over, ["\u{fffd}.edi"], "a file, never a folder");
     }
 
     #[test]

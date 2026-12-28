@@ -421,10 +421,19 @@ impl Transport for SftpTransport {
         )
     }
 
+    /// The files a listing left where they lie ([`Claiming::turned_away`]).
+    fn turned_away(&self) -> transport::Turned {
+        self.claiming.turned_away()
+    }
+
     fn sending(&self) -> transport::Sending {
         transport::Sending::Streamed(
             "each WRITE request carries the next piece of the body as it is read",
         )
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Streamed("each READ asks for the next piece of the file")
     }
 
     /// Put the file in place on the connection kept for the server, keys
