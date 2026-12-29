@@ -836,7 +836,7 @@ mod tests {
         let taken = arrived.remove(0).taken().expect("taken");
         assert_eq!(taken.observation(FILE_NAME), Some("edi-x12-1"));
 
-        let named = context::MessageContext::new()
+        let named = context::Context::new()
             .with_value(FILE_NAME, xcore::ScalarValue::Text("edi-x12-1".into()));
         let send = SftpTransport::new(address.clone())
             .logging_in_as("out")

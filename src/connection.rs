@@ -20,7 +20,6 @@ use std::sync::mpsc::{Receiver, RecvError, SendError, Sender, SyncSender, channe
 use std::sync::{Arc, Mutex, MutexGuard};
 use xcore::lock::Locked;
 
-use context::property::FILE_NAME;
 use transport::body::chunked;
 use transport::claim::{Claiming, Taken};
 use transport::error::{Result, TransportError, classify, protocol_error};
@@ -168,7 +167,7 @@ impl Connection {
                 // keeps for a send to write it by (ADR-0024, amendment
                 // 2026-10-20), as a file dropped in a folder carries it.
                 let from = origin(&dropped);
-                arrival(from, claimed, &asking, told).observing(FILE_NAME, dropped)
+                arrival(from, claimed, &asking, told).named(dropped)
             })
             .collect())
     }
