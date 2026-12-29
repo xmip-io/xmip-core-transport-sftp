@@ -802,7 +802,7 @@ mod tests {
         dropped
             .locked()
             .files
-            .insert("edi-x12-1".to_string(), b"ISA".to_vec());
+            .insert("edi-x12-1".into(), b"ISA".to_vec());
         let (to_drop, to_out) = (Arc::clone(&dropped), Arc::clone(&out));
         let host = SigningKey::from_bytes(&[0x5e; 32]);
         let chosen = move |user: &str| Arc::clone(if user == "drop" { &to_drop } else { &to_out });
@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(taken.observation(FILE_NAME), Some("edi-x12-1"));
 
         let named = context::MessageContext::new()
-            .with_value(FILE_NAME, xcore::ScalarValue::Text("edi-x12-1".to_string()));
+            .with_value(FILE_NAME, xcore::ScalarValue::Text("edi-x12-1".into()));
         let send = SftpTransport::new(address.clone())
             .logging_in_as("out")
             .with_password(secret)
