@@ -69,7 +69,7 @@ test = false
 transport = { workspace = true, features = ["test-support"] }
 # The presenter's trait a stand-in for ssh-key's implements in the tests,
 # which never link a mechanism's module (ADR-0068).
-authenticate = { workspace = true }
+identity = { workspace = true }
 # A key of each type the tests draw and write as a `key` secret holds it.
 ssh = { workspace = true, features = ["test-support"] }
 

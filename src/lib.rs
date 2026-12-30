@@ -36,7 +36,7 @@
 //! handed (`net::login::Check`) admits it: a password, or a key whose
 //! signature verified, for the user it names. The loopback's checks the one
 //! password its own near end was built with, the System Tests' asks
-//! `authenticate/password` and `authenticate/ssh-key`.
+//! `identity/password` and `identity_ssh_key::authenticate`.
 //!
 //! **Outward it presents through the mechanisms' presenters** (ADR-0019
 //! clause 3 and ADR-0068, amendments 2026-12-04): a key by ssh-key's, in
@@ -53,8 +53,8 @@
 //! carries the key's fingerprint as `ssh.key`, the user as `ssh.user`, and the
 //! signature and the signed data it covers (RFC 4252 section 7, the session
 //! identifier first) as `ssh.signature` and `ssh.session` — the vocabulary
-//! `xmip-core-identify-ssh-key` and `-username` read, each name declared once
-//! in `context::property`, and what `xmip-core-authenticate-ssh-key` checks
+//! `xmip-core-identity-ssh-key` and `-username` read, each name declared once
+//! in `context::property`, and what `xmip-core-identity-ssh-key` checks
 //! the signature over. Until 2026-09-28 `ssh.session` carried the session
 //! identifier alone, which no signature covers, so the gate could never
 //! verify a key an SFTP arrival presented. A password authentication carries

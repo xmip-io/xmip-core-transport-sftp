@@ -4,8 +4,8 @@
 //! server — one channel at a time per connection, one directory to a user —
 //! which is all a loopback and the System Tests need. A login is admitted
 //! only where the [`Check`] the server is handed admits it (`net::login`):
-//! a password, which `authenticate/password` proves, or a key whose
-//! signature verified, which `authenticate/ssh-key` says is the user's or
+//! a password, which `identity/password` proves, or a key whose
+//! signature verified, which `identity_ssh_key::authenticate` says is the user's or
 //! not — authenticators a transport does not link. A client that keeps its connection
 //! opens a channel per file, and each is served in turn until the client
 //! hangs up; [`serving`] serves every client a listener accepts at once,
@@ -182,7 +182,7 @@ pub fn serving_each(
 mod tests {
     use super::*;
     use crate::client::{Client, Credential};
-    use authenticate::present::Presenter as _;
+    use identity::authenticate::present::Presenter as _;
     use ssh::key::{ECDSA_P256, ED25519, RSA};
     use ssh::private_key::PrivateKey;
     use std::net::TcpListener;

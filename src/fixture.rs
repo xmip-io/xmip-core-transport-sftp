@@ -4,8 +4,8 @@
 
 use std::sync::{Arc, LazyLock};
 
-use authenticate::AuthenticateError;
-use authenticate::present::{Identity, Presenter};
+use identity::authenticate::AuthenticateError;
+use identity::authenticate::present::{Identity, Presenter};
 use net::login::{self, Check};
 use ssh::private_key::PrivateKey;
 use transport::stand_in::StandIn;
@@ -87,7 +87,10 @@ impl Presenter for Keyed {
         _channel: &Channel,
     ) -> Result<Box<dyn Exchange>, AuthenticateError> {
         if form.frame != Frame::Ssh {
-            return Err(authenticate::present::unpresented(&self.mechanism(), form));
+            return Err(identity::authenticate::present::unpresented(
+                &self.mechanism(),
+                form,
+            ));
         }
         let pem = identity.held(SecretKind::Key, "stand-in")?;
         let key =

@@ -25,7 +25,7 @@ pub enum Credential {
     /// A password, presented in the clear over the encrypted channel.
     Password(Zeroizing<String>),
     /// A key, presented by its mechanism's presentation, ssh-key's
-    /// (`authenticate::present`; ADR-0068): it offers its algorithm and
+    /// (`identity::authenticate::present`; ADR-0068): it offers its algorithm and
     /// public key, then signs the signed data this end lays out for them
     /// (RFC 4252 section 7), so the far end can hold the peer to the key.
     /// The key never reaches the transport.
