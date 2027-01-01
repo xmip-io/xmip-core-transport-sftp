@@ -162,13 +162,24 @@ impl Connection {
         Ok(taken
             .into_iter()
             .zip(acknowledgements)
-            .map(|(Taken { dropped, claimed }, told)| {
-                // The name it was dropped under, which the Message Context
-                // keeps for a send to write it by (ADR-0024, amendment
-                // 2026-10-20), as a file dropped in a folder carries it.
-                let from = origin(&dropped);
-                arrival(from, claimed, &asking, told).named(dropped)
-            })
+            .map(
+                |(
+                    Taken {
+                        dropped,
+                        claimed,
+                        modified,
+                    },
+                    told,
+                )| {
+                    // The name it was dropped under, which the Message Context
+                    // keeps for a send to write it by (ADR-0024, amendment
+                    // 2026-10-20), as a file dropped in a folder carries it.
+                    let from = origin(&dropped);
+                    arrival(from, claimed, &asking, told)
+                        .named(dropped)
+                        .written_at(modified)
+                },
+            )
             .collect())
     }
 }

@@ -125,6 +125,10 @@ impl<'s, 'a, 'c> SftpSite<'s, 'a, 'c> {
 impl ClaimSite for SftpSite<'_, '_, '_> {
     type Stamp = Stamp;
 
+    fn modified(&self, stamp: &Stamp) -> Option<i128> {
+        Some(i128::from(stamp.modified).saturating_mul(codec::civil::NANOS_A_SECOND))
+    }
+
     fn listed(&self) -> Result<Vec<Listed<Stamp>>> {
         self.0.borrow_mut().list()
     }

@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn each_user_has_a_directory_and_a_file_keeps_its_name_both_ways() {
-        use context::property::FILE_NAME;
+        use context::property::{FILE_MODIFIED, FILE_NAME};
         use std::sync::Arc;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = format!("sftp://{}", listener.local_addr().expect("address"));
@@ -835,6 +835,13 @@ mod tests {
         assert_eq!(arrived.len(), 1);
         let taken = arrived.remove(0).taken().expect("taken");
         assert_eq!(taken.observation(FILE_NAME), Some("edi-x12-1"));
+        let written = taken
+            .observation(FILE_MODIFIED)
+            .expect("when it was written");
+        assert!(
+            written.ends_with(".000000000Z"),
+            "{written}: whole seconds, UTC"
+        );
 
         let named = context::Context::new()
             .with_value(FILE_NAME, xcore::ScalarValue::Text("edi-x12-1".into()));
